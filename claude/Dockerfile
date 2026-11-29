@@ -56,7 +56,7 @@ RUN apt-get update \
       file unzip zip bzip2 zstd tree xxd bsdextrautils patch rsync openssl gnupg sqlite3 \
       fd-find shellcheck bc gettext-base moreutils lsof git-lfs \
       bind9-dnsutils netcat-openbsd iproute2 \
-      build-essential skopeo shfmt \
+      build-essential skopeo shfmt ansible-core \
  && ln -s /usr/bin/fdfind /usr/local/bin/fd \
  && rm -rf /var/lib/apt/lists/*
 # Rootless image builds (podman build / buildah) inside this container. The user runs with

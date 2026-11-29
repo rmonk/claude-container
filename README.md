@@ -125,6 +125,8 @@ podman build --pull -t ghcr.io/rmonk/claude-proxy:latest proxy/
     can run containers; it can't run jobs here, since `podman run` doesn't work (below).
   - **skopeo**: inspect and copy registry images without pulling them, e.g.
     `skopeo inspect docker://ghcr.io/rmonk/claude-code:latest`.
+  - **Ansible** (Debian's `ansible-core`, builtin modules only): runs playbooks over the container's normal
+    SSH access, e.g. the homelab's `ansible/` directory in system-maintenance.
   - **Podman/Buildah** (Debian's), for building images only: `podman build` and `buildah` work, but
     `podman run` doesn't, because a fresh `/proc` can't be mounted in this container. The user has
     no capabilities, so builds map only its own uid: every file in an image is owned by root. `RUN`
