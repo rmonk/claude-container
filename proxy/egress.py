@@ -1,8 +1,14 @@
 """Applies the egress policy in /etc/egress/egress.toml and reloads it when it changes.
 
-The policy itself (allow, block, inject) is data in that file; this is only the code that
+The policy itself (allow, block, inject, ask) is data in that file; this is only the code that
 enforces it. See egress/egress.example.toml. mitmdump loads this file as a script (see
 entrypoint.sh); test_egress.py tests it, and runs during the image build.
+
+In ask mode, a request to a host the policy neither allows nor blocks waits while the gate
+asks in the browser. The gate talks to the proxy over a UNIX socket that only the two of
+them mount (newline-delimited JSON): the proxy sends a `state` message on connect and after
+every change, and the gate sends `decide` and `forget` commands. Decisions other than "once"
+are saved in STATE.
 """
 import asyncio
 import base64
@@ -21,6 +27,10 @@ from mitmproxy import ctx, http
 
 PATH = os.environ.get("EGRESS_CONFIG", "/etc/egress/egress.toml")
 POLL_SECONDS = 2
+STATE = os.environ.get("EGRESS_STATE", "/var/lib/egress/decisions.json")
+ASK_SOCKET = os.environ.get("EGRESS_ASK_SOCKET", "/run/egress-ask/ask.sock")
+ASK_HOST = re.compile(r"^[a-z0-9_.:\[\]-]{1,253}$")
+MAX_SOCKET_BACKLOG = 1 << 20  # bytes queued for a gate that stopped reading; it's dropped
 VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 try:
     import certifi  # a mitmproxy dependency
@@ -105,12 +115,23 @@ class OAuth2Token:
             self.token = None
 
 
+class Ask:
+    """[ask]: whether to ask about hosts the policy doesn't cover, how long a request waits for
+    an answer (seconds), and how long a temporary decision lasts (minutes)."""
+
+    def __init__(self, enabled=False, timeout=120, temporary=60):
+        self.enabled = enabled
+        self.timeout = timeout
+        self.temporary = temporary
+
+
 class Policy:
-    def __init__(self, allow=(), block=(), inject=None, deny_all=False):
+    def __init__(self, allow=(), block=(), inject=None, deny_all=False, ask=None):
         self.allow = list(allow)
         self.block = list(block)
         self.inject = inject or {}
         self.deny_all = deny_all
+        self.ask = ask or Ask()
 
 
 def _hosts(data, section):
@@ -185,12 +206,110 @@ def _inject(data):
     return out
 
 
+def _ask(data):
+    table = data.get("ask", {})
+    if not isinstance(table, dict) or set(table) - {"enabled", "timeout", "temporary"}:
+        raise ValueError("[ask] takes only enabled, timeout and temporary")
+    enabled = table.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("[ask] enabled must be true or false")
+    ask = Ask(enabled=enabled)
+    for key in ("timeout", "temporary"):
+        value = table.get(key, getattr(ask, key))
+        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            raise ValueError(f"[ask] {key} must be a whole number above 0")
+        setattr(ask, key, value)
+    return ask
+
+
 def parse(text):
     data = tomllib.loads(text)
-    unknown = set(data) - {"allow", "block", "inject"}
+    unknown = set(data) - {"allow", "block", "inject", "ask"}
     if unknown:
         raise ValueError(f"unknown section(s): {', '.join(sorted(unknown))}")
-    return Policy(_hosts(data, "allow"), _hosts(data, "block"), _inject(data))
+    return Policy(_hosts(data, "allow"), _hosts(data, "block"), _inject(data), ask=_ask(data))
+
+
+class Decisions:
+    """Answers given in the browser for "1h" (temporary) and "always", by exact host name, kept
+    in a JSON file so they survive restarts. "Once" answers are never saved."""
+
+    def __init__(self, path):
+        self.path = path
+        self.items = {}  # host -> {"action": "allow"|"deny", "until": epoch or None, "at": epoch}
+        self.warned = False
+        try:
+            with open(path) as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as e:
+            logging.warning(f"egress ask: can't read {path}, starting with no saved decisions: {e}")
+            return
+        if not isinstance(data, dict):
+            return
+        for host, d in data.items():
+            if (
+                isinstance(d, dict)
+                and d.get("action") in ("allow", "deny")
+                and (d.get("until") is None or isinstance(d.get("until"), (int, float)))
+            ):
+                self.items[host] = {"action": d["action"], "until": d.get("until"), "at": d.get("at")}
+        self.prune()
+
+    def prune(self):
+        now = time.time()
+        expired = [h for h, d in self.items.items() if d["until"] is not None and d["until"] <= now]
+        for h in expired:
+            del self.items[h]
+        if expired:
+            self.save()
+
+    def get(self, host):
+        d = self.items.get(host)
+        if d and d["until"] is not None and d["until"] <= time.time():
+            self.prune()
+            return None
+        return d["action"] if d else None
+
+    def set(self, host, action, until):
+        self.items[host] = {"action": action, "until": until, "at": time.time()}
+        self.save()
+
+    def forget(self, host):
+        if self.items.pop(host, None) is None:
+            return False
+        self.save()
+        return True
+
+    def list(self):
+        return [{"host": h} | d for h, d in sorted(self.items.items())]
+
+    def save(self):
+        tmp = self.path + ".tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump(self.items, f, indent=1, sort_keys=True)
+            os.replace(tmp, self.path)
+            self.warned = False
+        except OSError as e:
+            if not self.warned:  # once until it works again, not on every decision
+                logging.error(f"egress ask: can't save decisions to {self.path}; they last until a restart: {e}")
+                self.warned = True
+
+
+class Pending:
+    """A host waiting for an answer, and the requests (by client connection) waiting on it."""
+
+    def __init__(self, host, timeout):
+        self.host = host
+        self.future = asyncio.get_running_loop().create_future()
+        self.since = time.time()
+        self.deadline = self.since + timeout
+        self.count = 0
+        self.clients = set()
+        self.conns = set()
+        self.timer = None
 
 
 def _matches(host, names):
@@ -256,16 +375,26 @@ class Egress:
         self.signature = None
         self.task = None
         self.quiet = QuietConnections()
+        self.decisions = Decisions(STATE)
+        self.pending = {}  # host -> Pending
+        self.once = {}  # client connection id -> hosts allowed "once" for that connection
+        self.writers = set()  # the gate's connections to the ask socket
+        self.server = None
+        self.ask_task = None
 
     def load(self, loader):
         logging.getLogger(CONNECTION_LOGGER).addFilter(self.quiet)
 
     def done(self):
         logging.getLogger(CONNECTION_LOGGER).removeFilter(self.quiet)
+        if self.server:
+            self.server.close()
 
     def running(self):
         self.read_policy()
-        self.task = asyncio.get_running_loop().create_task(self.watch())
+        loop = asyncio.get_running_loop()
+        self.task = loop.create_task(self.watch())
+        self.ask_task = loop.create_task(self.serve_ask())
 
     async def watch(self):
         while True:
@@ -304,27 +433,181 @@ class Egress:
         else:
             ctx.options.update(allow_hosts=[], ignore_hosts=[".*"])
         if not policy.deny_all:
+            others = "nothing" if policy.ask.enabled else "all hosts"
+            asking = (f"; asking about other hosts (wait {policy.ask.timeout}s, temporary {policy.ask.temporary}m)"
+                      if policy.ask.enabled else "")
             logging.info(
-                f"egress policy: allowing {policy.allow or 'all hosts'}; blocking {policy.block or 'nothing'}; "
-                f"injecting for {sorted(policy.inject) or 'nothing'}"
+                f"egress policy: allowing {policy.allow or others}; blocking {policy.block or 'nothing'}; "
+                f"injecting for {sorted(policy.inject) or 'nothing'}{asking}"
             )
+        # Hosts waiting for an answer that the new policy settles (or ask mode turned off).
+        for host in list(self.pending):
+            if (verdict := self.static(host)) is not None:
+                self._resolve(host, verdict)
+        self.broadcast()
 
-    def refusal(self, host):
+    def static(self, host):
+        """What the policy file says about `host`: (True, None) to allow, (False, reason) to
+        refuse, or None when ask mode decides."""
         p = self.policy
         if p is None or p.deny_all:
-            return "egress policy is invalid"
+            return False, "egress policy is invalid"
         if _matches(host, p.block):
-            return "blocked"
-        if p.allow and not _matches(host, p.allow):
-            return "not in the allow list"
-        return None
+            return False, "blocked"
+        if _matches(host, p.allow):
+            return True, None
+        if p.ask.enabled:
+            return None
+        if p.allow:
+            return False, "not in the allow list"
+        return True, None
 
-    def http_connect(self, flow: http.HTTPFlow):
-        self._check(flow, flow.request.host)
+    async def decide(self, flow, host):
+        host = host.lower().rstrip(".")
+        verdict = self.static(host)
+        if verdict is not None:
+            return verdict
+        if host in self.once.get(flow.client_conn.id, ()):
+            return True, None
+        action = self.decisions.get(host)
+        if action:
+            return (True, None) if action == "allow" else (False, "denied")
+        entry = self.pending.get(host)
+        if entry is None:
+            entry = self.pending[host] = Pending(host, self.policy.ask.timeout)
+            entry.timer = asyncio.get_running_loop().call_later(
+                self.policy.ask.timeout, self._timed_out, host, entry)
+            logging.info(f"egress ask: {host} is waiting for an answer")
+        entry.count += 1
+        entry.clients.add(_client(flow))
+        entry.conns.add(flow.client_conn.id)
+        self.broadcast()
+        return await entry.future
+
+    def _timed_out(self, host, entry):
+        if self.pending.get(host) is entry:
+            logging.info(f"egress ask: no answer for {host} in {self.policy.ask.timeout}s; refusing")
+            self._resolve(host, (False, "not approved"))
+
+    def _resolve(self, host, verdict):
+        entry = self.pending.pop(host, None)
+        if entry is None:
+            return
+        entry.timer.cancel()
+        if verdict[0]:
+            # "Once" covers the connections that were waiting, e.g. the requests inside a
+            # decrypted tunnel after its CONNECT.
+            for conn in entry.conns:
+                self.once.setdefault(conn, set()).add(host)
+        if not entry.future.done():
+            entry.future.set_result(verdict)
+        self.broadcast()
+
+    def answer(self, host, action, scope):
+        """The user's answer from the browser."""
+        if scope == "once":
+            logging.info(f"egress ask: {action} {host} once")
+        else:
+            until = None if scope == "always" else time.time() + self.policy.ask.temporary * 60
+            self.decisions.set(host, action, until)
+            logging.info(f"egress ask: {action} {host} "
+                         + ("always" if until is None else f"for {self.policy.ask.temporary}m"))
+        self._resolve(host, (True, None) if action == "allow" else (False, "denied"))
+        self.broadcast()
+
+    def client_disconnected(self, client):
+        self.once.pop(client.id, None)
+        # A host nobody is waiting for any more stops asking.
+        for host, entry in list(self.pending.items()):
+            entry.conns.discard(client.id)
+            if not entry.conns:
+                logging.info(f"egress ask: every request for {host} gave up waiting")
+                self._resolve(host, (False, "not approved"))
+
+    def state(self):
+        p = self.policy or Policy()
+        self.decisions.prune()
+        return {
+            "type": "state",
+            "enabled": not p.deny_all and p.ask.enabled,
+            "timeout": p.ask.timeout,
+            "temporary": p.ask.temporary,
+            "now": time.time(),
+            "pending": [
+                {"host": e.host, "clients": sorted(e.clients), "count": e.count, "since": e.since,
+                 "deadline": e.deadline}
+                for e in sorted(self.pending.values(), key=lambda e: e.since)
+            ],
+            "decisions": self.decisions.list(),
+        }
+
+    def broadcast(self):
+        if not self.writers:
+            return
+        line = (json.dumps(self.state()) + "\n").encode()
+        for w in list(self.writers):
+            if w.is_closing() or w.transport.get_write_buffer_size() > MAX_SOCKET_BACKLOG:
+                self.writers.discard(w)
+                w.close()
+            else:
+                w.write(line)
+
+    async def serve_ask(self):
+        if not os.path.isdir(os.path.dirname(ASK_SOCKET)):
+            logging.info(f"egress ask: no {os.path.dirname(ASK_SOCKET)}, so the gate can't ask; "
+                         "in ask mode, new hosts are refused after the timeout")
+            return
+        try:
+            try:
+                os.unlink(ASK_SOCKET)
+            except FileNotFoundError:
+                pass
+            self.server = await asyncio.start_unix_server(self._ask_client, path=ASK_SOCKET)
+            # Only the gate and the proxy mount this socket's volume.
+            os.chmod(ASK_SOCKET, 0o666)
+        except OSError as e:
+            logging.warning(f"egress ask: can't listen on {ASK_SOCKET}: {e}")
+
+    async def _ask_client(self, reader, writer):
+        self.writers.add(writer)
+        writer.write((json.dumps(self.state()) + "\n").encode())
+        try:
+            while line := await reader.readline():
+                try:
+                    self.command(json.loads(line))
+                except (ValueError, TypeError) as e:
+                    logging.warning(f"egress ask: ignoring a bad command from the gate: {e}")
+        except (ConnectionError, ValueError, asyncio.LimitOverrunError):
+            pass
+        finally:
+            self.writers.discard(writer)
+            writer.close()
+
+    def command(self, cmd):
+        if not isinstance(cmd, dict):
+            raise ValueError("not an object")
+        host = cmd.get("host")
+        if not isinstance(host, str) or not ASK_HOST.match(host):
+            raise ValueError(f"bad host {host!r}")
+        if cmd.get("op") == "decide":
+            if cmd.get("action") not in ("allow", "deny") or cmd.get("scope") not in ("once", "temporary", "always"):
+                raise ValueError("decide needs action allow|deny and scope once|temporary|always")
+            if self.policy is None:
+                raise ValueError("no policy loaded yet")
+            self.answer(host, cmd["action"], cmd["scope"])
+        elif cmd.get("op") == "forget":
+            if self.decisions.forget(host):
+                logging.info(f"egress ask: forgot the decision for {host}")
+            self.broadcast()
+        else:
+            raise ValueError(f"unknown op {cmd.get('op')!r}")
+
+    async def http_connect(self, flow: http.HTTPFlow):
+        await self._check(flow, flow.request.host)
 
     async def request(self, flow: http.HTTPFlow):
         host = flow.request.pretty_host
-        if self._check(flow, host):
+        if await self._check(flow, host):
             return
         # Only over HTTPS: a plain-HTTP request would carry the secret in the clear.
         if flow.request.scheme != "https":
@@ -370,8 +653,9 @@ class Egress:
         if flow.response is None:
             access(flow, "-", error=flow.error.msg if flow.error else None)
 
-    def _check(self, flow, host):
-        if reason := self.refusal(host):
+    async def _check(self, flow, host):
+        allowed, reason = await self.decide(flow, host)
+        if not allowed:
             flow.metadata["egress_block"] = reason
             flow.response = http.Response.make(403, f"{reason} (egress policy)\n".encode())
             return True

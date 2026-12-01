@@ -52,6 +52,27 @@
     <a class="button" href="/auth/manage">Done</a>
   </div>
   <button class="secondary" data-action="token-create">Create a token</button>
+  {{with .Ask}}{{if or .Enabled .Decisions}}
+  <h1>Egress approvals</h1>
+  <p>Answers you gave the proxy for hosts its policy doesn't cover{{if not .Enabled}} (ask mode is
+    off, so these aren't used until it's back on){{end}}. Forget one to be asked again. Hosts listed in
+    egress.toml are always allowed or blocked, whatever is saved here.</p>
+  <ul class="keys">
+    {{range .Decisions}}
+    <li>
+      <div>
+        <strong>{{.Host}}</strong> <span class="tag {{.Action}}">{{if eq .Action "allow"}}allowed{{else}}denied{{end}}</span>
+        <small>{{if .Until}}until {{.UntilTime.Format "2 Jan 2006 15:04 MST"}}{{else}}always{{end}}</small>
+      </div>
+      <span class="actions">
+        <button class="small" data-action="ask-forget" data-id="{{.Host}}" data-name="{{.Host}}">Forget</button>
+      </span>
+    </li>
+    {{else}}
+    <li><small>Nothing saved yet.</small></li>
+    {{end}}
+  </ul>
+  {{end}}{{end}}
   <p class="links"><a href="/">Open terminal</a> · <a href="/files/">Files</a> · <a href="/auth/logout">Sign out</a></p>
 </main>
 <script src="/auth/gate.js"></script>

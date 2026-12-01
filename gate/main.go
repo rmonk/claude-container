@@ -1,7 +1,8 @@
 // gate puts passkey (WebAuthn) login in front of ttyd. After a passkey login it proxies
 // every request, websockets included, to ttyd's UNIX socket and sets the header that
 // ttyd's --auth-header trusts; ttyd itself is reachable only through that socket.
-// It also serves GATE_FILES read-only at /files/ (see files.go).
+// It also serves GATE_FILES read-only at /files/ (see files.go), and passes the egress
+// proxy's questions about new hosts to the browser (see ask.go).
 package main
 
 import (
@@ -59,6 +60,7 @@ type config struct {
 	SetupCode  string        // GATE_SETUP_CODE: allows registering a passkey without one
 	Files      string        // GATE_FILES: the directory served at /files/ (read-only) and /dav/
 	SessionTTL time.Duration // GATE_SESSION_DAYS
+	AskSocket  string        // GATE_ASK_SOCKET: the egress proxy's ask-mode socket
 }
 
 type ceremony struct {
@@ -75,6 +77,7 @@ type gate struct {
 	proxy  http.Handler
 	files  *os.Root        // nil when GATE_FILES can't be opened
 	dav    *webdav.Handler // nil with files
+	ask    *asker
 
 	mu         sync.Mutex
 	ceremonies map[string]ceremony
@@ -91,6 +94,7 @@ func main() {
 		SetupCode:  strings.TrimSpace(os.Getenv("GATE_SETUP_CODE")),
 		Files:      envOr("GATE_FILES", "/files"),
 		SessionTTL: 30 * 24 * time.Hour,
+		AskSocket:  envOr("GATE_ASK_SOCKET", "/run/egress-ask/ask.sock"),
 	}
 	os.Unsetenv("GATE_SETUP_CODE")
 	if d := os.Getenv("GATE_SESSION_DAYS"); d != "" {
@@ -149,6 +153,7 @@ func newGate(cfg config) (*gate, error) {
 		return nil, err
 	}
 	g := &gate{cfg: cfg, secure: u.Scheme == "https", wa: wa, st: st, ceremonies: map[string]ceremony{}}
+	g.ask = newAsker(cfg.AskSocket)
 	if cfg.Files != "" {
 		if g.files, err = os.OpenRoot(cfg.Files); err != nil {
 			log.Printf("gate: /files/ and /dav/ are off: %v", err)
@@ -234,7 +239,7 @@ func (g *gate) serveAuth(w http.ResponseWriter, r *http.Request) {
 		g.page(w, r, "login.html")
 	case "GET /auth/register":
 		g.page(w, r, "register.html")
-	case "GET /auth/gate.js", "GET /auth/watch.js":
+	case "GET /auth/gate.js", "GET /auth/watch.js", "GET /auth/ask.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		b, _ := pages.ReadFile("pages/" + strings.TrimPrefix(r.URL.Path, "/auth/"))
 		w.Write(b)
@@ -254,6 +259,10 @@ func (g *gate) serveAuth(w http.ResponseWriter, r *http.Request) {
 		g.registerBegin(w, r)
 	case "POST /auth/register/finish":
 		g.registerFinish(w, r)
+	case "GET /auth/ask/events":
+		g.serveAskEvents(w, r)
+	case "POST /auth/ask/decide", "POST /auth/ask/forget":
+		g.serveAskCommand(w, r)
 	case "GET /auth/manage":
 		if !g.loggedIn(r) {
 			http.Redirect(w, r, "/auth/login", http.StatusSeeOther)
@@ -286,6 +295,7 @@ func (g *gate) page(w http.ResponseWriter, r *http.Request, name string) {
 		"Passkeys":     g.st.passkeys(),
 		"Tokens":       g.st.tokens(),
 		"DavURL":       g.cfg.Origin + "/dav/",
+		"Ask":          g.ask.summary(),
 	})
 }
 
@@ -583,12 +593,13 @@ func jsonError(w http.ResponseWriter, status int, err error) {
 	json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 }
 
-// watchScript goes first in ttyd's page; see pages/watch.js.
-var watchScript = []byte(`<script src="/auth/watch.js"></script>`)
+// watchScript goes first in ttyd's page (see pages/watch.js), with the ask-mode popup
+// (pages/ask.js).
+var watchScript = []byte(`<script src="/auth/watch.js"></script><script src="/auth/ask.js" defer></script>`)
 
 // modifyTTYDResponse keeps ttyd's responses out of the browser's cache, so a reload
 // always asks the gate (and lands on the sign-in page once the session is over), and
-// adds watch.js to ttyd's page.
+// adds watch.js and ask.js to ttyd's page.
 func modifyTTYDResponse(res *http.Response) error {
 	if res.StatusCode == http.StatusSwitchingProtocols {
 		return nil

@@ -279,6 +279,11 @@ hosts = []                      # only these hosts (and subdomains); empty: all 
 [block]
 hosts = ["example.com"]         # refused, subdomains included; wins over [allow]
 
+[ask]
+enabled = false                 # true: ask in the browser about hosts in neither list
+timeout = 120                   # seconds a request waits for an answer
+temporary = 60                  # minutes an "Allow 1h" / "Deny 1h" answer lasts
+
 [inject."api.github.com"]       # headers on every HTTPS request to exactly this host
 Authorization = "Bearer ${GITHUB_TOKEN}"
 
@@ -306,6 +311,29 @@ Authorization = { oauth2 = { token_url = "https://pufferpanel.example.com/oauth2
 - **Allow lists**: once `[allow]` lists anything, every other host is refused, including those Claude Code
   needs. Include `anthropic.com`, `claude.ai` and `claude.com`, plus whatever registries and services you
   use. Watch the proxy log for refusals.
+- **Ask mode**: with `[ask] enabled = true`, a request to a host that's in neither `[allow]` nor
+  `[block]` waits instead of going through. A card appears at the top right of the terminal page
+  with the host and six buttons: **Allow** or **Deny**, each **once**, for `temporary` minutes
+  (**1h** by default) or **always**. The listed hosts never ask: `[block]` always refuses and `[allow]`
+  always allows, whatever was answered, and an empty `[allow]` no longer means "allow everything".
+  - **Once** covers the requests waiting now, and later ones on the same connection (such as requests
+    inside a decrypted tunnel). The next connection asks again.
+  - **Shared**: requests to the same host share one card. The card goes from every open tab once one
+    of them answers.
+  - **Timeout**: unanswered requests are refused after `timeout` seconds (`reason="not approved"`), as
+    they are when nobody has the page open. A card also goes when every request waiting on it has
+    given up.
+  - **Background tabs**: the tab title shows `(n)`. After the first answer, the browser may ask to show
+    notifications, which then announce new cards while the tab is hidden.
+  - **Saved answers**: timed and permanent answers are kept by exact host name (not subdomains) in
+    `decisions.json` in the `egress-state` volume, so they survive restarts. `/auth/manage` lists them
+    under **Egress approvals**, with **Forget** to be asked again. Deleting the volume forgets them all.
+    "Once" answers are never saved. Refusals show `reason=denied`.
+  - **How the page reaches the proxy**: the proxy listens on a UNIX socket in the in-memory `ask-sock`
+    volume, which only the proxy and the gate mount. The claude container can't reach it, so Claude
+    can't approve its own requests. The gate passes the proxy's questions to signed-in browsers
+    (`/auth/ask/events`) and their answers back (`/auth/ask/decide`), checking the passkey session and
+    origin like its other actions. The proxy shares the gate's SELinux category for this.
 - **Mistakes**: if an edit is invalid (bad TOML, an unknown section, a misspelt key), the proxy logs why
   and keeps the previous policy. If the file is invalid when the proxy starts, it blocks everything until
   the file is fixed. Without the file, it allows everything and injects nothing.
