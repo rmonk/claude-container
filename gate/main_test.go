@@ -763,6 +763,46 @@ func TestAsk(t *testing.T) {
 	}
 }
 
+func TestAskEventsEndWhenSignedOut(t *testing.T) {
+	state := `{"type":"state","enabled":true,"pending":[],"decisions":[]}`
+	sock, _ := fakeProxy(t, state)
+	g := newTestGate(t, code)
+	g.ask = newAsker(sock)
+	srv := httptest.NewServer(g)
+	defer srv.Close()
+	b := newBrowser(t, g)
+	auth := virtualwebauthn.NewAuthenticator()
+	register(t, b, code, &auth)
+	r, _ := http.NewRequest("GET", srv.URL+"/auth/ask/events", nil)
+	b.prepare(r)
+	res, err := http.DefaultClient.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	stream := bufio.NewReader(res.Body)
+	if line, _ := stream.ReadString('\n'); !strings.HasPrefix(line, "data: ") {
+		t.Fatalf("first event: %q", line)
+	}
+	stream.ReadString('\n') // the blank line ending it
+	// "Sign out all other browsers" from elsewhere: the next change ends this stream
+	// instead of being sent.
+	if err := g.st.rotateKey(); err != nil {
+		t.Fatal(err)
+	}
+	g.ask.set(json.RawMessage(state))
+	done := make(chan string, 1)
+	go func() { rest, _ := io.ReadAll(stream); done <- string(rest) }()
+	select {
+	case rest := <-done:
+		if rest != "" {
+			t.Fatalf("sent after signing out: %q", rest)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("stream still open after signing out")
+	}
+}
+
 func TestAskUnavailable(t *testing.T) {
 	g := newTestGate(t, code)
 	b := newBrowser(t, g)

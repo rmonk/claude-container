@@ -306,10 +306,19 @@ class Pending:
         self.future = asyncio.get_running_loop().create_future()
         self.since = time.time()
         self.deadline = self.since + timeout
-        self.count = 0
-        self.clients = set()
-        self.conns = set()
+        self.waiting = {}  # client connection id -> [client address, requests waiting]
         self.timer = None
+
+    def add(self, conn, client):
+        self.waiting.setdefault(conn, [client, 0])[1] += 1
+
+    @property
+    def count(self):
+        return sum(n for _, n in self.waiting.values())
+
+    @property
+    def clients(self):
+        return {c for c, _ in self.waiting.values()}
 
 
 def _matches(host, names):
@@ -377,7 +386,7 @@ class Egress:
         self.quiet = QuietConnections()
         self.decisions = Decisions(STATE)
         self.pending = {}  # host -> Pending
-        self.once = {}  # client connection id -> hosts allowed "once" for that connection
+        self.once = {}  # client connection id -> {host: verdict} answered "once" for that connection
         self.writers = set()  # the gate's connections to the ask socket
         self.server = None
         self.ask_task = None
@@ -467,8 +476,8 @@ class Egress:
         verdict = self.static(host)
         if verdict is not None:
             return verdict
-        if host in self.once.get(flow.client_conn.id, ()):
-            return True, None
+        if once := self.once.get(flow.client_conn.id, {}).get(host):
+            return once
         action = self.decisions.get(host)
         if action:
             return (True, None) if action == "allow" else (False, "denied")
@@ -478,9 +487,7 @@ class Egress:
             entry.timer = asyncio.get_running_loop().call_later(
                 self.policy.ask.timeout, self._timed_out, host, entry)
             logging.info(f"egress ask: {host} is waiting for an answer")
-        entry.count += 1
-        entry.clients.add(_client(flow))
-        entry.conns.add(flow.client_conn.id)
+        entry.add(flow.client_conn.id, _client(flow))
         self.broadcast()
         return await entry.future
 
@@ -489,16 +496,18 @@ class Egress:
             logging.info(f"egress ask: no answer for {host} in {self.policy.ask.timeout}s; refusing")
             self._resolve(host, (False, "not approved"))
 
-    def _resolve(self, host, verdict):
+    def _resolve(self, host, verdict, once=False):
         entry = self.pending.pop(host, None)
         if entry is None:
             return
         entry.timer.cancel()
-        if verdict[0]:
-            # "Once" covers the connections that were waiting, e.g. the requests inside a
-            # decrypted tunnel after its CONNECT.
-            for conn in entry.conns:
-                self.once.setdefault(conn, set()).add(host)
+        if once:
+            # A "once" answer covers the connections that were waiting, e.g. the requests
+            # inside a decrypted tunnel after its CONNECT, or a reused plain-HTTP connection.
+            # Timed and permanent answers aren't copied here: they're looked up each time,
+            # so they stop applying when they expire or are forgotten.
+            for conn in entry.waiting:
+                self.once.setdefault(conn, {})[host] = verdict
         if not entry.future.done():
             entry.future.set_result(verdict)
         self.broadcast()
@@ -512,17 +521,22 @@ class Egress:
             self.decisions.set(host, action, until)
             logging.info(f"egress ask: {action} {host} "
                          + ("always" if until is None else f"for {self.policy.ask.temporary}m"))
-        self._resolve(host, (True, None) if action == "allow" else (False, "denied"))
+        self._resolve(host, (True, None) if action == "allow" else (False, "denied"), once=scope == "once")
         self.broadcast()
 
     def client_disconnected(self, client):
         self.once.pop(client.id, None)
         # A host nobody is waiting for any more stops asking.
+        changed = False
         for host, entry in list(self.pending.items()):
-            entry.conns.discard(client.id)
-            if not entry.conns:
+            if entry.waiting.pop(client.id, None) is None:
+                continue
+            changed = True
+            if not entry.waiting:
                 logging.info(f"egress ask: every request for {host} gave up waiting")
                 self._resolve(host, (False, "not approved"))
+        if changed:
+            self.broadcast()
 
     def state(self):
         p = self.policy or Policy()

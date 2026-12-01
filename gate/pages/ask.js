@@ -72,11 +72,11 @@
     name.textContent = p.host;
     const meta = document.createElement("div");
     meta.className = "meta";
-    const t = span(state.temporary);
     const rows = [
-      [["allow", "once", "Allow once"], ["allow", "temporary", `Allow ${t}`], ["allow", "always", "Allow always"]],
-      [["deny", "once", "Deny once"], ["deny", "temporary", `Deny ${t}`], ["deny", "always", "Deny always"]],
+      [["allow", "once", "Allow once"], ["allow", "temporary", ""], ["allow", "always", "Allow always"]],
+      [["deny", "once", "Deny once"], ["deny", "temporary", ""], ["deny", "always", "Deny always"]],
     ];
+    const timed = []; // the "temporary" buttons, relabelled when the policy's duration changes
     const error = document.createElement("div");
     error.className = "error";
     el.append(name, meta);
@@ -86,6 +86,7 @@
       for (const [action, scope, label] of row) {
         const b = document.createElement("button");
         b.textContent = label;
+        if (scope === "temporary") timed.push([b, action === "allow" ? "Allow" : "Deny"]);
         if (action === "deny") b.className = "deny";
         b.addEventListener("click", () => decide(el, p.host, action, scope));
         div.append(b);
@@ -94,7 +95,7 @@
     }
     el.append(error);
     el.setAttribute("aria-label", `Allow claude to reach ${p.host}?`);
-    return { el, meta };
+    return { el, meta, timed };
   }
 
   function tick() {
@@ -121,6 +122,8 @@
         notify(p);
       }
       Object.assign(c, { deadline: p.deadline, count: p.count, clients: (p.clients || []).join(", ") });
+      // A reload may change the duration while the card waits; the proxy applies the new one.
+      for (const [b, verb] of c.timed) b.textContent = `${verb} ${span(state.temporary)}`;
     }
     for (const [h, c] of cards) {
       if (!seen.has(h)) {

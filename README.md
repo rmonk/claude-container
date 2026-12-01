@@ -316,8 +316,11 @@ Authorization = { oauth2 = { token_url = "https://pufferpanel.example.com/oauth2
   with the host and six buttons: **Allow** or **Deny**, each **once**, for `temporary` minutes
   (**1h** by default) or **always**. The listed hosts never ask: `[block]` always refuses and `[allow]`
   always allows, whatever was answered, and an empty `[allow]` no longer means "allow everything".
-  - **Once** covers the requests waiting now, and later ones on the same connection (such as requests
-    inside a decrypted tunnel). The next connection asks again.
+  - **Once** (allow or deny) covers the requests waiting now, and later ones on the same connection
+    (such as requests inside a decrypted tunnel, or a reused plain-HTTP connection). The next
+    connection asks again. Timed and permanent answers are looked up on every request, so expiring or
+    forgetting one applies to open connections too. A plain HTTPS tunnel is checked only when it
+    opens, though, so one that's already open stays open.
   - **Shared**: requests to the same host share one card. The card goes from every open tab once one
     of them answers.
   - **Timeout**: unanswered requests are refused after `timeout` seconds (`reason="not approved"`), as

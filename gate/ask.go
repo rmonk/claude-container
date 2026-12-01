@@ -168,7 +168,9 @@ func (a *asker) summary() *askSummary {
 	return &s
 }
 
-// serveAskEvents streams the state to a signed-in browser until its session ends.
+// serveAskEvents streams the state to a signed-in browser until its session ends. The
+// session is checked again before every message, so removing its passkey or signing out
+// other browsers ends the stream at once rather than when the session would have expired.
 func (g *gate) serveAskEvents(w http.ResponseWriter, r *http.Request) {
 	_, until, ok := g.sessionUntil(r)
 	if !ok {
@@ -190,6 +192,9 @@ func (g *gate) serveAskEvents(w http.ResponseWriter, r *http.Request) {
 	keepalive := time.NewTicker(25 * time.Second)
 	defer keepalive.Stop()
 	for send := true; ; send = true {
+		if _, _, ok := g.sessionUntil(r); !ok {
+			return // the EventSource reconnects, and gets a 401 (ask.js then stops)
+		}
 		if send {
 			fmt.Fprintf(w, "data: %s\n\n", g.ask.current())
 		} else {

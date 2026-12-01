@@ -444,6 +444,51 @@ class AskTest(AddonTest):
         addon.client_disconnected(f.client_conn)
         self.assertEqual(addon.once, {})
 
+    async def test_saved_answers_are_not_kept_per_connection(self):
+        addon, _ = self.load(ASK)
+        f, task = await self.connect(addon, "new.test")
+        addon.answer("new.test", "allow", "temporary")
+        await task
+        self.assertEqual(addon.once, {})
+        # Forgetting it asks again, even on the same connection.
+        addon.command({"op": "forget", "host": "new.test"})
+        g = self.flow("new.test")
+        g.client_conn = f.client_conn
+        task = asyncio.ensure_future(addon.request(g))
+        await asyncio.sleep(0)
+        self.assertFalse(task.done())
+        self.assertIn("new.test", addon.pending)
+        task.cancel()
+
+    async def test_deny_once_covers_the_connection(self):
+        addon, _ = self.load(ASK)
+        f = self.flow("new.test", scheme="http")
+        task = asyncio.ensure_future(addon.request(f))
+        await asyncio.sleep(0)
+        addon.answer("new.test", "deny", "once")
+        await task
+        g = self.flow("new.test", scheme="http")
+        g.client_conn = f.client_conn
+        await addon.request(g)
+        self.assertEqual(g.metadata["egress_block"], "denied")
+        self.assertEqual(addon.pending, {})
+
+    async def test_one_client_of_two_gives_up(self):
+        addon, _ = self.load(ASK)
+        other = self.flow("new.test")
+        other.client_conn.peername = ("10.0.0.2", 1234)
+        (f1, t1), (f2, t2) = await self.connect(addon, "new.test"), await self.connect(addon, "new.test", other)
+        pending = addon.state()["pending"][0]
+        self.assertEqual((pending["count"], len(pending["clients"])), (2, 2))
+        with mock.patch.object(addon, "broadcast") as broadcast:
+            addon.client_disconnected(f2.client_conn)
+        broadcast.assert_called()
+        pending = addon.state()["pending"][0]
+        self.assertEqual(pending["count"], 1)
+        self.assertNotIn("10.0.0.2", pending["clients"])
+        addon.answer("new.test", "allow", "once")
+        await asyncio.gather(t1, t2)
+
     async def test_requests_share_one_question(self):
         addon, _ = self.load(ASK)
         (f1, t1), (f2, t2) = [await self.connect(addon, "new.test") for _ in range(2)]
