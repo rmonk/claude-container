@@ -197,11 +197,14 @@ reason the signer does.
   - **Add a passkey** for another device, which needs no setup code while you're signed in. A synced
     passkey (iCloud Keychain, Google Password Manager, 1Password) already covers all your devices.
   - **Rename** a passkey.
-  - **Remove** a passkey. Every browser that signed in with it is signed out at once, so removing a lost
-    device's passkey locks that device out. The last passkey can't be removed; add another first.
-  - **Sign out all other browsers**, which keeps this one signed in.
-- **Sessions** last `GATE_SESSION_DAYS` (default 30). When one ends, an open terminal disconnects and its
-  tab goes to the sign-in page (tmux keeps running). `/auth/logout` signs this browser out.
+  - **Remove** a passkey. Every browser that signed in with it is signed out at once, open terminals
+    included, so removing a lost device's passkey locks that device out. The last passkey can't be
+    removed; add another first.
+  - **Sign out all other browsers**, which keeps this one signed in. Their open terminals close at
+    once. This browser's open terminal reconnects by itself, since it was opened with the old session.
+- **Sessions** last `GATE_SESSION_DAYS` (default 30). When one ends (it expires, or its passkey is
+  removed, or other browsers are signed out), an open terminal disconnects and its tab goes to the
+  sign-in page (tmux keeps running). `/auth/logout` signs this browser out.
 - **Lost every passkey**: set `GATE_SETUP_CODE` again, redeploy, register a new one, then remove the old
   ones at `/auth/manage`.
 - **Hostname**: passkeys are tied to the hostname of `GATE_ORIGIN` (set in `.env`). If that changes,

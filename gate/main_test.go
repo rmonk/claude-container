@@ -816,6 +816,67 @@ func TestAskUnavailable(t *testing.T) {
 	}
 }
 
+func TestWebsocketEndsWhenRevoked(t *testing.T) {
+	g := newTestGate(t, code)
+	srv := httptest.NewServer(g)
+	defer srv.Close()
+	laptop, phone := virtualwebauthn.NewAuthenticator(), virtualwebauthn.NewAuthenticator()
+	a := newBrowser(t, g)
+	register(t, a, code, &laptop)
+	register(t, a, "", &phone)
+	signIn := func(name string, cred *virtualwebauthn.Authenticator) *browser {
+		b := newBrowser(t, g)
+		if c, out := login(t, b, cred); c != http.StatusOK {
+			t.Fatalf("%s login: %d %s", name, c, out)
+		}
+		return b
+	}
+	terminal := func(b *browser) (net.Conn, *bufio.Reader) {
+		conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		fmt.Fprintf(conn, "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
+			"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: %s\r\nCookie: %s=%s\r\n\r\n",
+			origin, sessionCookie, b.cookies[sessionCookie])
+		br := bufio.NewReader(conn)
+		if res, err := http.ReadResponse(br, nil); err != nil || res.StatusCode != http.StatusSwitchingProtocols {
+			t.Fatalf("websocket: %v %v", res, err)
+		}
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		return conn, br
+	}
+	closed := func(what string, br *bufio.Reader) {
+		t.Helper()
+		if _, err := io.ReadAll(br); err != nil {
+			t.Fatalf("terminal still open after %s: %v", what, err)
+		}
+	}
+
+	// Removing a passkey closes the terminals signed in with it.
+	_, phoneTerm := terminal(signIn("phone", &phone))
+	a.must("POST", "/auth/manage/remove", `{"id":"`+g.st.passkeys()[1].ID+`"}`)
+	closed("removing its passkey", phoneTerm)
+
+	// Signing out other browsers closes their terminals but not this browser's.
+	_, mineR := terminal(a)
+	_, otherTerm := terminal(signIn("laptop", &laptop))
+	a.must("POST", "/auth/manage/signout-others", "")
+	closed("signing out other browsers", otherTerm)
+	// This browser got a new cookie, but the terminal it opened before keeps its old
+	// session, which the new key no longer accepts: it closes too, like every other
+	// pre-existing session. A terminal opened with the new cookie stays open.
+	closed("signing out other browsers (this browser's old terminal)", mineR)
+	conn, br := terminal(a)
+	g.revokeSessions() // nothing changed for this session
+	conn.Write([]byte("ping"))
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(br, buf); err != nil || string(buf) != "ping" {
+		t.Fatalf("terminal with a valid session closed: %q %v", buf, err)
+	}
+}
+
 func TestWebsocketEndsWithSession(t *testing.T) {
 	g := newTestGate(t, code)
 	srv := httptest.NewServer(g)

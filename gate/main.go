@@ -82,6 +82,9 @@ type gate struct {
 	mu         sync.Mutex
 	ceremonies map[string]ceremony
 	setupMu    sync.Mutex // serialises setup-code checks, which are slowed on failure
+
+	revokedMu sync.Mutex
+	revoked   chan struct{} // closed (and replaced) when sessions may have ended early
 }
 
 func main() {
@@ -218,9 +221,11 @@ func (g *gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Header.Get("Upgrade") != "" {
 		// The proxy closes the websocket when this context ends, so an open terminal
-		// doesn't outlive its session; watch.js then takes the page to the sign-in page.
+		// doesn't outlive its session, whether it expires, its passkey is removed or
+		// other browsers are signed out; watch.js then takes the page to the sign-in page.
 		ctx, cancel := context.WithDeadline(r.Context(), until)
 		defer cancel()
+		go g.cancelWhenRevoked(ctx, cancel, r)
 		r = r.WithContext(ctx)
 	}
 	g.proxy.ServeHTTP(w, r)
@@ -419,6 +424,7 @@ func (g *gate) manage(w http.ResponseWriter, r *http.Request) {
 	case "/auth/manage/remove":
 		if err = g.st.remove(body.ID); err == nil {
 			log.Printf("gate: removed passkey %s", body.ID)
+			g.revokeSessions()
 			// Its sessions end with it, this browser's included if it signed in with it.
 			if body.ID == current {
 				next = "/auth/login"
@@ -427,6 +433,7 @@ func (g *gate) manage(w http.ResponseWriter, r *http.Request) {
 	case "/auth/manage/signout-others":
 		if err = g.st.rotateKey(); err == nil {
 			log.Printf("gate: signed out all other browsers")
+			g.revokeSessions()
 			g.startSession(w, current)
 		}
 	case "/auth/manage/token-create":
@@ -547,6 +554,45 @@ func (g *gate) sessionUntil(r *http.Request) (string, time.Time, bool) {
 		return "", time.Time{}, false
 	}
 	return cred, until, true
+}
+
+// revokedSignal returns a channel that is closed the next time sessions may have ended
+// before their expiry (see revokeSessions).
+func (g *gate) revokedSignal() <-chan struct{} {
+	g.revokedMu.Lock()
+	defer g.revokedMu.Unlock()
+	if g.revoked == nil {
+		g.revoked = make(chan struct{})
+	}
+	return g.revoked
+}
+
+// revokeSessions wakes everything that holds a session open (terminal websockets, the ask
+// event stream) to check it again, after a passkey is removed or the session key replaced.
+func (g *gate) revokeSessions() {
+	g.revokedMu.Lock()
+	defer g.revokedMu.Unlock()
+	if g.revoked != nil {
+		close(g.revoked)
+		g.revoked = nil
+	}
+}
+
+// cancelWhenRevoked calls cancel once r's session is no longer valid, checking each time
+// sessions are revoked, until ctx ends.
+func (g *gate) cancelWhenRevoked(ctx context.Context, cancel context.CancelFunc, r *http.Request) {
+	for {
+		revoked := g.revokedSignal() // before checking, so a revocation in between isn't missed
+		if !g.loggedIn(r) {
+			cancel()
+			return
+		}
+		select {
+		case <-revoked:
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 func (g *gate) loggedIn(r *http.Request) bool {

@@ -9,6 +9,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -168,9 +169,9 @@ func (a *asker) summary() *askSummary {
 	return &s
 }
 
-// serveAskEvents streams the state to a signed-in browser until its session ends. The
-// session is checked again before every message, so removing its passkey or signing out
-// other browsers ends the stream at once rather than when the session would have expired.
+// serveAskEvents streams the state to a signed-in browser until its session ends: it
+// expires, its passkey is removed or other browsers are signed out (the session is also
+// checked again before every message).
 func (g *gate) serveAskEvents(w http.ResponseWriter, r *http.Request) {
 	_, until, ok := g.sessionUntil(r)
 	if !ok {
@@ -185,8 +186,11 @@ func (g *gate) serveAskEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
-	changed, cancel := g.ask.subscribe()
+	changed, unsubscribe := g.ask.subscribe()
+	defer unsubscribe()
+	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	go g.cancelWhenRevoked(ctx, cancel, r)
 	expired := time.NewTimer(time.Until(until))
 	defer expired.Stop()
 	keepalive := time.NewTicker(25 * time.Second)
@@ -207,7 +211,7 @@ func (g *gate) serveAskEvents(w http.ResponseWriter, r *http.Request) {
 			send = false
 		case <-expired.C:
 			return // the EventSource reconnects, and gets a 401 (ask.js then stops)
-		case <-r.Context().Done():
+		case <-ctx.Done():
 			return
 		}
 	}
