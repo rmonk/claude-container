@@ -328,13 +328,21 @@ Authorization = { oauth2 = { token_url = "https://pufferpanel.example.com/oauth2
     of them answers.
   - **Timeout**: unanswered requests are refused after `timeout` seconds (`reason="not approved"`), as
     they are when nobody has the page open. A card also goes when every request waiting on it has
-    given up.
+    given up. Some clients give up long before the timeout (Claude Code drops some connections after
+    about 5 seconds), so their cards can vanish quickly; they usually retry, which brings the card back.
   - **Background tabs**: the tab title shows `(n)`. After the first answer, the browser may ask to show
     notifications, which then announce new cards while the tab is hidden.
   - **Saved answers**: timed and permanent answers are kept by exact host name (not subdomains) in
     `decisions.json` in the `egress-state` volume, so they survive restarts. `/auth/manage` lists them
     under **Egress approvals**, with **Forget** to be asked again. Deleting the volume forgets them all.
     "Once" answers are never saved. Refusals show `reason=denied`.
+  - **Server-side tools**: Claude Code's web search runs on Anthropic's servers, not in the container.
+    Claude Code sends the request to `api.anthropic.com` and gets the results back in the reply, so the
+    proxy never sees the sites searched, and allowing `api.anthropic.com` allows searching. The proxy
+    only sees which host each connection goes to (it doesn't decrypt that traffic), so it can't tell
+    a search from the rest of the conversation. To limit searching, deny the tool in Claude Code's own
+    settings (`"permissions": { "deny": ["WebSearch"] }` in `~/.claude/settings.json`). Web fetch is
+    different: Claude Code fetches the page from the container, so the site's host gets its own card.
   - **How the page reaches the proxy**: the proxy listens on a UNIX socket in the in-memory `ask-sock`
     volume, which only the proxy and the gate mount. The claude container can't reach it, so Claude
     can't approve its own requests. The gate passes the proxy's questions to signed-in browsers
