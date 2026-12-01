@@ -14,6 +14,21 @@ f=$CA_DIR/mitmproxy-ca.pem
 groupmod -o -g "$(stat -c %g "$f")" mitmproxy
 usermod -o -u "$(stat -c %u "$f")" mitmproxy >/dev/null  # hides "no changes"
 
+# Ask mode (see egress.py): the ask-sock volume, shared only with the gate, belongs to uid
+# and gid 1000 (the gate's user). Put the mitmproxy user in that group so it can create its
+# socket there. The saved answers live in the egress-state volume.
+ASK_DIR=/run/egress-ask
+if [ -d "$ASK_DIR" ]; then
+  g=$(stat -c %g "$ASK_DIR")
+  group=$(getent group "$g" | cut -d: -f1)
+  if [ -z "$group" ]; then
+    group=egressask
+    groupadd -o -g "$g" "$group"
+  fi
+  usermod -aG "$group" mitmproxy
+fi
+[ -d /var/lib/egress ] && chown mitmproxy: /var/lib/egress
+
 # Publish only the CA certificate (not the private key in mitmproxy-ca.pem), once
 # mitmproxy has created it. /ca-cert is the mitmproxy-ca-cert volume.
 if [ -d /ca-cert ]; then

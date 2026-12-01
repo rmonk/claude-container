@@ -8,7 +8,8 @@
 # "api.example.com".
 
 [allow]
-# The only hosts claude may reach. Empty: every host that isn't blocked.
+# The only hosts claude may reach. Empty: every host that isn't blocked (in ask mode,
+# below: none without asking).
 # An allow list must include what Claude Code itself uses, e.g. "anthropic.com",
 # "claude.ai", "claude.com", plus package registries and GitHub if you use them.
 hosts = []
@@ -16,6 +17,16 @@ hosts = []
 [block]
 # Hosts claude may not reach, even if they're allowed.
 hosts = []
+
+[ask]
+# Ask mode: a request to a host that's in neither list above waits while the terminal page
+# shows a popup to allow or deny it once, for `temporary` minutes, or always. Hosts in the
+# lists are always allowed or blocked without asking, and with ask mode on an empty allow
+# list no longer means "allow everything". Saved answers are listed (and can be forgotten)
+# on /auth/manage. Unanswered requests are refused after `timeout` seconds.
+enabled = false
+timeout = 120
+temporary = 60
 
 # [inject."<host>"]: headers set on every HTTPS request to exactly that host. Only
 # these hosts are decrypted (claude trusts mitmproxy's CA); all other traffic passes

@@ -652,8 +652,228 @@ func TestTTYDPage(t *testing.T) {
 			t.Fatalf("%s: Content-Length %s for %d bytes", path, n, w.Body.Len())
 		}
 	}
-	if c, _ := b.do("GET", "/auth/watch.js", ""); c != http.StatusOK {
-		t.Fatalf("watch.js: %d", c)
+	for _, js := range []string{"/auth/watch.js", "/auth/ask.js"} {
+		if c, _ := b.do("GET", js, ""); c != http.StatusOK {
+			t.Fatalf("%s: %d", js, c)
+		}
+	}
+}
+
+// fakeProxy listens like the egress proxy's ask socket: it sends `state` to each
+// connection and passes the commands it receives to the returned channel.
+func fakeProxy(t *testing.T, state string) (string, <-chan map[string]string) {
+	sock := filepath.Join(t.TempDir(), "ask.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	cmds := make(chan map[string]string, 10)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { conn.Close() })
+			go func() {
+				fmt.Fprintln(conn, state)
+				sc := bufio.NewScanner(conn)
+				for sc.Scan() {
+					var cmd map[string]string
+					json.Unmarshal(sc.Bytes(), &cmd)
+					cmds <- cmd
+				}
+			}()
+		}
+	}()
+	return sock, cmds
+}
+
+func TestAsk(t *testing.T) {
+	state := `{"type":"state","enabled":true,"temporary":60,"pending":[{"host":"new.test"}],` +
+		`"decisions":[{"host":"saved.test","action":"deny","until":null}]}`
+	sock, cmds := fakeProxy(t, state)
+	g := newTestGate(t, code)
+	g.ask = newAsker(sock)
+	srv := httptest.NewServer(g)
+	defer srv.Close()
+	b := newBrowser(t, g)
+
+	// Everything needs a session.
+	for _, req := range [][2]string{{"GET", "/auth/ask/events"}, {"POST", "/auth/ask/decide"}, {"POST", "/auth/ask/forget"}} {
+		if c, _ := b.do(req[0], req[1], `{"host":"new.test","action":"allow","scope":"once"}`); c != http.StatusUnauthorized {
+			t.Fatalf("%s %s signed out: %d", req[0], req[1], c)
+		}
+	}
+	auth := virtualwebauthn.NewAuthenticator()
+	register(t, b, code, &auth)
+	for deadline := time.Now().Add(5 * time.Second); g.ask.summary() == nil; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("never connected to the fake proxy")
+		}
+	}
+
+	// The browser gets the state as an event.
+	r, _ := http.NewRequest("GET", srv.URL+"/auth/ask/events", nil)
+	b.prepare(r)
+	res, err := http.DefaultClient.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if ct := res.Header.Get("Content-Type"); ct != "text/event-stream" {
+		t.Fatalf("events: Content-Type %q", ct)
+	}
+	line, _ := bufio.NewReader(res.Body).ReadString('\n')
+	if line != "data: "+state+"\n" {
+		t.Fatalf("events: %q", line)
+	}
+
+	// Answers are checked and forwarded; cross-origin ones refused.
+	b.must("POST", "/auth/ask/decide", `{"host":"new.test","action":"allow","scope":"temporary"}`)
+	if got := <-cmds; got["op"] != "decide" || got["host"] != "new.test" || got["action"] != "allow" || got["scope"] != "temporary" {
+		t.Fatalf("decide sent %v", got)
+	}
+	b.must("POST", "/auth/ask/forget", `{"host":"saved.test"}`)
+	if got := <-cmds; got["op"] != "forget" || got["host"] != "saved.test" {
+		t.Fatalf("forget sent %v", got)
+	}
+	for _, body := range []string{
+		`{"host":"a b","action":"allow","scope":"once"}`,
+		`{"host":"new.test","action":"maybe","scope":"once"}`,
+		`{"host":"new.test","action":"allow","scope":"forever"}`,
+	} {
+		if c, _ := b.do("POST", "/auth/ask/decide", body); c != http.StatusBadRequest {
+			t.Fatalf("decide %s: %d", body, c)
+		}
+	}
+	r2 := httptest.NewRequest("POST", "/auth/ask/decide", strings.NewReader(`{"host":"new.test","action":"allow","scope":"once"}`))
+	b.prepare(r2)
+	r2.Header.Set("Origin", "https://evil.test")
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, r2)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin decide: %d", w.Code)
+	}
+
+	// The manage page lists saved decisions.
+	if page := b.must("GET", "/auth/manage", ""); !strings.Contains(page, "saved.test") {
+		t.Fatalf("manage page lacks the saved decision")
+	}
+}
+
+func TestAskEventsEndWhenSignedOut(t *testing.T) {
+	state := `{"type":"state","enabled":true,"pending":[],"decisions":[]}`
+	sock, _ := fakeProxy(t, state)
+	g := newTestGate(t, code)
+	g.ask = newAsker(sock)
+	srv := httptest.NewServer(g)
+	defer srv.Close()
+	b := newBrowser(t, g)
+	auth := virtualwebauthn.NewAuthenticator()
+	register(t, b, code, &auth)
+	r, _ := http.NewRequest("GET", srv.URL+"/auth/ask/events", nil)
+	b.prepare(r)
+	res, err := http.DefaultClient.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	stream := bufio.NewReader(res.Body)
+	if line, _ := stream.ReadString('\n'); !strings.HasPrefix(line, "data: ") {
+		t.Fatalf("first event: %q", line)
+	}
+	stream.ReadString('\n') // the blank line ending it
+	// "Sign out all other browsers" from elsewhere: the next change ends this stream
+	// instead of being sent.
+	if err := g.st.rotateKey(); err != nil {
+		t.Fatal(err)
+	}
+	g.ask.set(json.RawMessage(state))
+	done := make(chan string, 1)
+	go func() { rest, _ := io.ReadAll(stream); done <- string(rest) }()
+	select {
+	case rest := <-done:
+		if rest != "" {
+			t.Fatalf("sent after signing out: %q", rest)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("stream still open after signing out")
+	}
+}
+
+func TestAskUnavailable(t *testing.T) {
+	g := newTestGate(t, code)
+	b := newBrowser(t, g)
+	auth := virtualwebauthn.NewAuthenticator()
+	register(t, b, code, &auth)
+	if c, _ := b.do("POST", "/auth/ask/decide", `{"host":"new.test","action":"allow","scope":"once"}`); c != http.StatusServiceUnavailable {
+		t.Fatalf("decide without a proxy: %d", c)
+	}
+	if page := b.must("GET", "/auth/manage", ""); strings.Contains(page, "Egress approvals") {
+		t.Fatalf("manage page shows approvals without a proxy")
+	}
+}
+
+func TestWebsocketEndsWhenRevoked(t *testing.T) {
+	g := newTestGate(t, code)
+	srv := httptest.NewServer(g)
+	defer srv.Close()
+	laptop, phone := virtualwebauthn.NewAuthenticator(), virtualwebauthn.NewAuthenticator()
+	a := newBrowser(t, g)
+	register(t, a, code, &laptop)
+	register(t, a, "", &phone)
+	signIn := func(name string, cred *virtualwebauthn.Authenticator) *browser {
+		b := newBrowser(t, g)
+		if c, out := login(t, b, cred); c != http.StatusOK {
+			t.Fatalf("%s login: %d %s", name, c, out)
+		}
+		return b
+	}
+	terminal := func(b *browser) (net.Conn, *bufio.Reader) {
+		conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		fmt.Fprintf(conn, "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
+			"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: %s\r\nCookie: %s=%s\r\n\r\n",
+			origin, sessionCookie, b.cookies[sessionCookie])
+		br := bufio.NewReader(conn)
+		if res, err := http.ReadResponse(br, nil); err != nil || res.StatusCode != http.StatusSwitchingProtocols {
+			t.Fatalf("websocket: %v %v", res, err)
+		}
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		return conn, br
+	}
+	closed := func(what string, br *bufio.Reader) {
+		t.Helper()
+		if _, err := io.ReadAll(br); err != nil {
+			t.Fatalf("terminal still open after %s: %v", what, err)
+		}
+	}
+
+	// Removing a passkey closes the terminals signed in with it.
+	_, phoneTerm := terminal(signIn("phone", &phone))
+	a.must("POST", "/auth/manage/remove", `{"id":"`+g.st.passkeys()[1].ID+`"}`)
+	closed("removing its passkey", phoneTerm)
+
+	// Signing out other browsers closes their terminals but not this browser's.
+	_, mineR := terminal(a)
+	_, otherTerm := terminal(signIn("laptop", &laptop))
+	a.must("POST", "/auth/manage/signout-others", "")
+	closed("signing out other browsers", otherTerm)
+	// This browser got a new cookie, but the terminal it opened before keeps its old
+	// session, which the new key no longer accepts: it closes too, like every other
+	// pre-existing session. A terminal opened with the new cookie stays open.
+	closed("signing out other browsers (this browser's old terminal)", mineR)
+	conn, br := terminal(a)
+	g.revokeSessions() // nothing changed for this session
+	conn.Write([]byte("ping"))
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(br, buf); err != nil || string(buf) != "ping" {
+		t.Fatalf("terminal with a valid session closed: %q %v", buf, err)
 	}
 }
 

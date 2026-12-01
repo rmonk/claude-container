@@ -62,7 +62,7 @@ if (register) run(register, async () => {
   });
 });
 
-// Manage page: rename, remove, sign out other browsers, WebDAV tokens.
+// Manage page: rename, remove, sign out other browsers, WebDAV tokens, egress approvals.
 document.querySelectorAll("[data-action]").forEach((button) => run(button, async () => {
   const { action, id, name } = button.dataset;
   if (action === "rename") {
@@ -90,6 +90,12 @@ document.querySelectorAll("[data-action]").forEach((button) => run(button, async
   if (action === "token-revoke") {
     if (!confirm(`Revoke "${name}"? Anything using it loses access at once.`)) return null;
     return post("/auth/manage/token-revoke", { id });
+  }
+  if (action === "ask-forget") {
+    await post("/auth/ask/forget", { host: id });
+    // The proxy applies it asynchronously; give it a moment before the page reloads.
+    await new Promise((r) => setTimeout(r, 300));
+    return { next: "/auth/manage" };
   }
   if (!confirm("Sign out every other browser? This one stays signed in.")) return null;
   return post("/auth/manage/signout-others");

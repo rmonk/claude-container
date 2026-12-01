@@ -197,11 +197,14 @@ reason the signer does.
   - **Add a passkey** for another device, which needs no setup code while you're signed in. A synced
     passkey (iCloud Keychain, Google Password Manager, 1Password) already covers all your devices.
   - **Rename** a passkey.
-  - **Remove** a passkey. Every browser that signed in with it is signed out at once, so removing a lost
-    device's passkey locks that device out. The last passkey can't be removed; add another first.
-  - **Sign out all other browsers**, which keeps this one signed in.
-- **Sessions** last `GATE_SESSION_DAYS` (default 30). When one ends, an open terminal disconnects and its
-  tab goes to the sign-in page (tmux keeps running). `/auth/logout` signs this browser out.
+  - **Remove** a passkey. Every browser that signed in with it is signed out at once, open terminals
+    included, so removing a lost device's passkey locks that device out. The last passkey can't be
+    removed; add another first.
+  - **Sign out all other browsers**, which keeps this one signed in. Their open terminals close at
+    once. This browser's open terminal reconnects by itself, since it was opened with the old session.
+- **Sessions** last `GATE_SESSION_DAYS` (default 30). When one ends (it expires, or its passkey is
+  removed, or other browsers are signed out), an open terminal disconnects and its tab goes to the
+  sign-in page (tmux keeps running). `/auth/logout` signs this browser out.
 - **Lost every passkey**: set `GATE_SETUP_CODE` again, redeploy, register a new one, then remove the old
   ones at `/auth/manage`.
 - **Hostname**: passkeys are tied to the hostname of `GATE_ORIGIN` (set in `.env`). If that changes,
@@ -279,6 +282,11 @@ hosts = []                      # only these hosts (and subdomains); empty: all 
 [block]
 hosts = ["example.com"]         # refused, subdomains included; wins over [allow]
 
+[ask]
+enabled = false                 # true: ask in the browser about hosts in neither list
+timeout = 120                   # seconds a request waits for an answer
+temporary = 60                  # minutes an "Allow 1h" / "Deny 1h" answer lasts
+
 [inject."api.github.com"]       # headers on every HTTPS request to exactly this host
 Authorization = "Bearer ${GITHUB_TOKEN}"
 
@@ -306,6 +314,40 @@ Authorization = { oauth2 = { token_url = "https://pufferpanel.example.com/oauth2
 - **Allow lists**: once `[allow]` lists anything, every other host is refused, including those Claude Code
   needs. Include `anthropic.com`, `claude.ai` and `claude.com`, plus whatever registries and services you
   use. Watch the proxy log for refusals.
+- **Ask mode**: with `[ask] enabled = true`, a request to a host that's in neither `[allow]` nor
+  `[block]` waits instead of going through. A card appears at the top right of the terminal page
+  with the host and six buttons: **Allow** or **Deny**, each **once**, for `temporary` minutes
+  (**1h** by default) or **always**. The listed hosts never ask: `[block]` always refuses and `[allow]`
+  always allows, whatever was answered, and an empty `[allow]` no longer means "allow everything".
+  - **Once** (allow or deny) covers the requests waiting now, and later ones on the same connection
+    (such as requests inside a decrypted tunnel, or a reused plain-HTTP connection). The next
+    connection asks again. Timed and permanent answers are looked up on every request, so expiring or
+    forgetting one applies to open connections too. A plain HTTPS tunnel is checked only when it
+    opens, though, so one that's already open stays open.
+  - **Shared**: requests to the same host share one card. The card goes from every open tab once one
+    of them answers.
+  - **Timeout**: unanswered requests are refused after `timeout` seconds (`reason="not approved"`), as
+    they are when nobody has the page open. A card also goes when every request waiting on it has
+    given up. Some clients give up long before the timeout (Claude Code drops some connections after
+    about 5 seconds), so their cards can vanish quickly; they usually retry, which brings the card back.
+  - **Background tabs**: the tab title shows `(n)`. After the first answer, the browser may ask to show
+    notifications, which then announce new cards while the tab is hidden.
+  - **Saved answers**: timed and permanent answers are kept by exact host name (not subdomains) in
+    `decisions.json` in the `egress-state` volume, so they survive restarts. `/auth/manage` lists them
+    under **Egress approvals**, with **Forget** to be asked again. Deleting the volume forgets them all.
+    "Once" answers are never saved. Refusals show `reason=denied`.
+  - **Server-side tools**: Claude Code's web search runs on Anthropic's servers, not in the container.
+    Claude Code sends the request to `api.anthropic.com` and gets the results back in the reply, so the
+    proxy never sees the sites searched, and allowing `api.anthropic.com` allows searching. The proxy
+    only sees which host each connection goes to (it doesn't decrypt that traffic), so it can't tell
+    a search from the rest of the conversation. To limit searching, deny the tool in Claude Code's own
+    settings (`"permissions": { "deny": ["WebSearch"] }` in `~/.claude/settings.json`). Web fetch is
+    different: Claude Code fetches the page from the container, so the site's host gets its own card.
+  - **How the page reaches the proxy**: the proxy listens on a UNIX socket in the in-memory `ask-sock`
+    volume, which only the proxy and the gate mount. The claude container can't reach it, so Claude
+    can't approve its own requests. The gate passes the proxy's questions to signed-in browsers
+    (`/auth/ask/events`) and their answers back (`/auth/ask/decide`), checking the passkey session and
+    origin like its other actions. The proxy shares the gate's SELinux category for this.
 - **Mistakes**: if an edit is invalid (bad TOML, an unknown section, a misspelt key), the proxy logs why
   and keeps the previous policy. If the file is invalid when the proxy starts, it blocks everything until
   the file is fixed. Without the file, it allows everything and injects nothing.

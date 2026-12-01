@@ -90,6 +90,16 @@ class ParseTest(unittest.TestCase):
     def test_oauth2_empty_variable_skips_host(self):
         self.assertEqual(policy(OAUTH2, ID="cid", SECRET="").inject, {})
 
+    def test_ask(self):
+        a = policy("").ask
+        self.assertEqual((a.enabled, a.timeout, a.temporary), (False, 120, 60))
+        a = policy("[ask]\nenabled = true\ntimeout = 30\ntemporary = 15").ask
+        self.assertEqual((a.enabled, a.timeout, a.temporary), (True, 30, 15))
+        for text in ["[ask]\nenabled = 1", "[ask]\ntimeout = 0", "[ask]\ntemporary = true",
+                     "[ask]\ntimeout = 1.5", "[ask]\nwait = 3", "ask = 1"]:
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                policy(text)
+
     def test_oauth2_rejects_mistakes(self):
         for conf in [
             'token_url = "https://p.test/t", client_id = "c"',
@@ -220,7 +230,12 @@ class AddonTest(unittest.IsolatedAsyncioTestCase):
         path = os.path.join(d.name, "egress.toml")
         with open(path, "w") as f:
             f.write(text)
-        patches = [mock.patch.object(egress, "PATH", path), mock.patch.dict(os.environ, env)]
+        patches = [
+            mock.patch.object(egress, "PATH", path),
+            mock.patch.object(egress, "STATE", os.path.join(d.name, "decisions.json")),
+            mock.patch.object(egress, "ASK_SOCKET", os.path.join(d.name, "ask.sock")),
+            mock.patch.dict(os.environ, env),
+        ]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
@@ -232,6 +247,7 @@ class AddonTest(unittest.IsolatedAsyncioTestCase):
         # test's event loop; later tests' log calls would then fail on the closed loop.
         self.addCleanup(tctx.master._legacy_log_events.uninstall)
         addon.read_policy()
+        self.dir = d.name
         return addon, tctx
 
     def flow(self, host, path="/", scheme="https"):
@@ -244,7 +260,7 @@ class AddonTest(unittest.IsolatedAsyncioTestCase):
         addon, _ = self.load('[allow]\nhosts = ["ok.test"]\n[block]\nhosts = ["bad.ok.test"]')
         for host, refused in [("ok.test", False), ("api.ok.test", False), ("bad.ok.test", True), ("other.test", True)]:
             f = self.flow(host)
-            addon.http_connect(f)
+            await addon.http_connect(f)
             with self.subTest(host=host):
                 self.assertEqual(f.response is not None and f.response.status_code == 403, refused)
 
@@ -309,7 +325,7 @@ class AddonTest(unittest.IsolatedAsyncioTestCase):
         addon, _ = self.load('[allow]\nhosts = ["ok.test"]')
         f = self.flow("ok.test")
         f.request.method = "CONNECT"
-        addon.http_connect(f)
+        await addon.http_connect(f)
         f.response = tflow.tresp(status_code=200)
         with self.assertLogs(level="INFO") as logs:
             addon.http_connected(f)
@@ -317,7 +333,7 @@ class AddonTest(unittest.IsolatedAsyncioTestCase):
         self.assertRegex(logs.output[0], r"client=\S+ method=CONNECT url=ok.test:443 status=200$")
         f = self.flow("other.test")
         f.request.method = "CONNECT"
-        addon.http_connect(f)
+        await addon.http_connect(f)
         with self.assertLogs(level="INFO") as logs:
             addon.http_connect_error(f)
         self.assertEqual(logs.records[0].levelname, "WARNING")
@@ -351,6 +367,199 @@ class AddonTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r.getMessage() for r in logs.records], ["mitmproxy has crashed!"])
         addon.done()
         self.assertNotIn(addon.quiet, server.filters)
+
+
+ASK = '[ask]\nenabled = true\ntimeout = 5\n[allow]\nhosts = ["ok.test"]\n[block]\nhosts = ["bad.test"]\n'
+
+
+class AskTest(AddonTest):
+    """Ask mode: requests to hosts the policy doesn't cover wait for an answer."""
+
+    async def connect(self, addon, host, flow=None):
+        """Starts a CONNECT to `host` and returns (flow, task) once it is waiting or done."""
+        f = flow or self.flow(host)
+        f.request.method = "CONNECT"
+        task = asyncio.ensure_future(addon.http_connect(f))
+        await asyncio.sleep(0)
+        return f, task
+
+    def refused(self, f):
+        return f.response is not None and f.response.status_code == 403
+
+    async def test_static_policy_wins(self):
+        addon, _ = self.load(ASK)
+        addon.decisions.set("bad.test", "allow", None)
+        addon.decisions.set("ok.test", "deny", None)
+        f, task = await self.connect(addon, "bad.test")
+        await task
+        self.assertEqual(f.metadata["egress_block"], "blocked")
+        f, task = await self.connect(addon, "api.ok.test")
+        await task
+        self.assertIsNone(f.response)
+        self.assertEqual(addon.pending, {})
+
+    async def test_ask_off_is_unchanged(self):
+        addon, _ = self.load("[ask]\ntimeout = 5")
+        f, task = await self.connect(addon, "any.test")
+        await task
+        self.assertIsNone(f.response)
+
+    async def test_answers(self):
+        addon, _ = self.load(ASK)
+        for action, scope, refused, saved in [
+            ("allow", "once", False, None), ("deny", "once", True, None),
+            ("allow", "temporary", False, "allow"), ("deny", "always", True, "deny"),
+        ]:
+            host = f"{action}-{scope}.test"
+            with self.subTest(action=action, scope=scope):
+                f, task = await self.connect(addon, host)
+                self.assertFalse(task.done())
+                self.assertEqual([p["host"] for p in addon.state()["pending"]], [host])
+                addon.command({"op": "decide", "host": host, "action": action, "scope": scope})
+                await task
+                self.assertEqual(self.refused(f), refused)
+                self.assertEqual(addon.decisions.get(host), saved)
+                self.assertEqual(addon.pending, {})
+        until = addon.decisions.items["allow-temporary.test"]["until"]
+        self.assertAlmostEqual(until, time.time() + 3600, delta=5)
+        self.assertIsNone(addon.decisions.items["deny-always.test"]["until"])
+        # Saved answers apply at once; "once" asks again on a new connection.
+        f, task = await self.connect(addon, "deny-always.test")
+        await task
+        self.assertEqual(f.metadata["egress_block"], "denied")
+        f, task = await self.connect(addon, "allow-once.test")
+        self.assertFalse(task.done())
+        task.cancel()
+
+    async def test_once_covers_the_connection(self):
+        addon, _ = self.load(ASK)
+        f, task = await self.connect(addon, "new.test")
+        addon.answer("new.test", "allow", "once")
+        await task
+        # A request inside the same (decrypted) tunnel doesn't ask again.
+        g = self.flow("new.test")
+        g.client_conn = f.client_conn
+        await addon.request(g)
+        self.assertIsNone(g.response)
+        addon.client_disconnected(f.client_conn)
+        self.assertEqual(addon.once, {})
+
+    async def test_saved_answers_are_not_kept_per_connection(self):
+        addon, _ = self.load(ASK)
+        f, task = await self.connect(addon, "new.test")
+        addon.answer("new.test", "allow", "temporary")
+        await task
+        self.assertEqual(addon.once, {})
+        # Forgetting it asks again, even on the same connection.
+        addon.command({"op": "forget", "host": "new.test"})
+        g = self.flow("new.test")
+        g.client_conn = f.client_conn
+        task = asyncio.ensure_future(addon.request(g))
+        await asyncio.sleep(0)
+        self.assertFalse(task.done())
+        self.assertIn("new.test", addon.pending)
+        task.cancel()
+
+    async def test_deny_once_covers_the_connection(self):
+        addon, _ = self.load(ASK)
+        f = self.flow("new.test", scheme="http")
+        task = asyncio.ensure_future(addon.request(f))
+        await asyncio.sleep(0)
+        addon.answer("new.test", "deny", "once")
+        await task
+        g = self.flow("new.test", scheme="http")
+        g.client_conn = f.client_conn
+        await addon.request(g)
+        self.assertEqual(g.metadata["egress_block"], "denied")
+        self.assertEqual(addon.pending, {})
+
+    async def test_one_client_of_two_gives_up(self):
+        addon, _ = self.load(ASK)
+        other = self.flow("new.test")
+        other.client_conn.peername = ("10.0.0.2", 1234)
+        (f1, t1), (f2, t2) = await self.connect(addon, "new.test"), await self.connect(addon, "new.test", other)
+        pending = addon.state()["pending"][0]
+        self.assertEqual((pending["count"], len(pending["clients"])), (2, 2))
+        with mock.patch.object(addon, "broadcast") as broadcast:
+            addon.client_disconnected(f2.client_conn)
+        broadcast.assert_called()
+        pending = addon.state()["pending"][0]
+        self.assertEqual(pending["count"], 1)
+        self.assertNotIn("10.0.0.2", pending["clients"])
+        addon.answer("new.test", "allow", "once")
+        await asyncio.gather(t1, t2)
+
+    async def test_requests_share_one_question(self):
+        addon, _ = self.load(ASK)
+        (f1, t1), (f2, t2) = [await self.connect(addon, "new.test") for _ in range(2)]
+        self.assertEqual(len(addon.pending), 1)
+        self.assertEqual(addon.state()["pending"][0]["count"], 2)
+        addon.answer("new.test", "deny", "once")
+        await asyncio.gather(t1, t2)
+        self.assertTrue(self.refused(f1) and self.refused(f2))
+
+    async def test_timeout(self):
+        addon, _ = self.load(ASK.replace("timeout = 5", "timeout = 1"))
+        f, task = await self.connect(addon, "new.test")
+        await asyncio.wait_for(task, 3)
+        self.assertEqual(f.metadata["egress_block"], "not approved")
+        self.assertEqual(addon.pending, {})
+
+    async def test_gave_up(self):
+        addon, _ = self.load(ASK)
+        f, task = await self.connect(addon, "new.test")
+        addon.client_disconnected(f.client_conn)
+        await task
+        self.assertEqual(addon.pending, {})
+
+    async def test_reload_settles_waiting_hosts(self):
+        addon, _ = self.load(ASK)
+        f, task = await self.connect(addon, "new.test")
+        with open(egress.PATH, "w") as fh:
+            fh.write(ASK.replace('"bad.test"', '"bad.test", "new.test"'))
+        addon.read_policy()
+        await task
+        self.assertEqual(f.metadata["egress_block"], "blocked")
+
+    async def test_expiry_and_persistence(self):
+        addon, _ = self.load(ASK)
+        addon.decisions.set("a.test", "allow", None)
+        addon.decisions.set("b.test", "deny", time.time() - 1)
+        addon.decisions.set("c.test", "deny", time.time() + 60)
+        self.assertIsNone(addon.decisions.get("b.test"))
+        again = egress.Decisions(os.path.join(self.dir, "decisions.json"))
+        self.assertEqual({h: d["action"] for h, d in again.items.items()}, {"a.test": "allow", "c.test": "deny"})
+        addon.command({"op": "forget", "host": "a.test"})
+        self.assertIsNone(egress.Decisions(again.path).get("a.test"))
+
+    async def test_bad_commands(self):
+        addon, _ = self.load(ASK)
+        for cmd in [[], {"op": "decide", "host": "a b", "action": "allow", "scope": "once"},
+                    {"op": "decide", "host": "a.test", "action": "maybe", "scope": "once"},
+                    {"op": "decide", "host": "a.test", "action": "allow", "scope": "forever"},
+                    {"op": "nope", "host": "a.test"}]:
+            with self.subTest(cmd=cmd), self.assertRaises(ValueError):
+                addon.command(cmd)
+
+    async def test_socket(self):
+        addon, _ = self.load(ASK)
+        await addon.serve_ask()
+        self.addCleanup(addon.server.close)
+        reader, writer = await asyncio.open_unix_connection(egress.ASK_SOCKET)
+        self.addCleanup(writer.close)
+        first = json.loads(await reader.readline())
+        self.assertEqual((first["type"], first["enabled"], first["temporary"], first["pending"]),
+                         ("state", True, 60, []))
+        f, task = await self.connect(addon, "new.test")
+        state = json.loads(await reader.readline())
+        self.assertEqual([(p["host"], p["count"]) for p in state["pending"]], [("new.test", 1)])
+        writer.write(b"not json\n")
+        writer.write(json.dumps({"op": "decide", "host": "new.test", "action": "allow", "scope": "always"}).encode() + b"\n")
+        await asyncio.wait_for(task, 3)
+        self.assertIsNone(f.response)
+        while state["pending"]:
+            state = json.loads(await reader.readline())
+        self.assertEqual([(d["host"], d["action"]) for d in state["decisions"]], [("new.test", "allow")])
 
 
 class MaskUrlTest(unittest.TestCase):

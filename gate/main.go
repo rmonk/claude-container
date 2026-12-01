@@ -1,7 +1,8 @@
 // gate puts passkey (WebAuthn) login in front of ttyd. After a passkey login it proxies
 // every request, websockets included, to ttyd's UNIX socket and sets the header that
 // ttyd's --auth-header trusts; ttyd itself is reachable only through that socket.
-// It also serves GATE_FILES read-only at /files/ (see files.go).
+// It also serves GATE_FILES read-only at /files/ (see files.go), and passes the egress
+// proxy's questions about new hosts to the browser (see ask.go).
 package main
 
 import (
@@ -59,6 +60,7 @@ type config struct {
 	SetupCode  string        // GATE_SETUP_CODE: allows registering a passkey without one
 	Files      string        // GATE_FILES: the directory served at /files/ (read-only) and /dav/
 	SessionTTL time.Duration // GATE_SESSION_DAYS
+	AskSocket  string        // GATE_ASK_SOCKET: the egress proxy's ask-mode socket
 }
 
 type ceremony struct {
@@ -75,10 +77,14 @@ type gate struct {
 	proxy  http.Handler
 	files  *os.Root        // nil when GATE_FILES can't be opened
 	dav    *webdav.Handler // nil with files
+	ask    *asker
 
 	mu         sync.Mutex
 	ceremonies map[string]ceremony
 	setupMu    sync.Mutex // serialises setup-code checks, which are slowed on failure
+
+	revokedMu sync.Mutex
+	revoked   chan struct{} // closed (and replaced) when sessions may have ended early
 }
 
 func main() {
@@ -91,6 +97,7 @@ func main() {
 		SetupCode:  strings.TrimSpace(os.Getenv("GATE_SETUP_CODE")),
 		Files:      envOr("GATE_FILES", "/files"),
 		SessionTTL: 30 * 24 * time.Hour,
+		AskSocket:  envOr("GATE_ASK_SOCKET", "/run/egress-ask/ask.sock"),
 	}
 	os.Unsetenv("GATE_SETUP_CODE")
 	if d := os.Getenv("GATE_SESSION_DAYS"); d != "" {
@@ -149,6 +156,7 @@ func newGate(cfg config) (*gate, error) {
 		return nil, err
 	}
 	g := &gate{cfg: cfg, secure: u.Scheme == "https", wa: wa, st: st, ceremonies: map[string]ceremony{}}
+	g.ask = newAsker(cfg.AskSocket)
 	if cfg.Files != "" {
 		if g.files, err = os.OpenRoot(cfg.Files); err != nil {
 			log.Printf("gate: /files/ and /dav/ are off: %v", err)
@@ -213,9 +221,11 @@ func (g *gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Header.Get("Upgrade") != "" {
 		// The proxy closes the websocket when this context ends, so an open terminal
-		// doesn't outlive its session; watch.js then takes the page to the sign-in page.
+		// doesn't outlive its session, whether it expires, its passkey is removed or
+		// other browsers are signed out; watch.js then takes the page to the sign-in page.
 		ctx, cancel := context.WithDeadline(r.Context(), until)
 		defer cancel()
+		go g.cancelWhenRevoked(ctx, cancel, r)
 		r = r.WithContext(ctx)
 	}
 	g.proxy.ServeHTTP(w, r)
@@ -234,7 +244,7 @@ func (g *gate) serveAuth(w http.ResponseWriter, r *http.Request) {
 		g.page(w, r, "login.html")
 	case "GET /auth/register":
 		g.page(w, r, "register.html")
-	case "GET /auth/gate.js", "GET /auth/watch.js":
+	case "GET /auth/gate.js", "GET /auth/watch.js", "GET /auth/ask.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		b, _ := pages.ReadFile("pages/" + strings.TrimPrefix(r.URL.Path, "/auth/"))
 		w.Write(b)
@@ -254,6 +264,10 @@ func (g *gate) serveAuth(w http.ResponseWriter, r *http.Request) {
 		g.registerBegin(w, r)
 	case "POST /auth/register/finish":
 		g.registerFinish(w, r)
+	case "GET /auth/ask/events":
+		g.serveAskEvents(w, r)
+	case "POST /auth/ask/decide", "POST /auth/ask/forget":
+		g.serveAskCommand(w, r)
 	case "GET /auth/manage":
 		if !g.loggedIn(r) {
 			http.Redirect(w, r, "/auth/login", http.StatusSeeOther)
@@ -286,6 +300,7 @@ func (g *gate) page(w http.ResponseWriter, r *http.Request, name string) {
 		"Passkeys":     g.st.passkeys(),
 		"Tokens":       g.st.tokens(),
 		"DavURL":       g.cfg.Origin + "/dav/",
+		"Ask":          g.ask.summary(),
 	})
 }
 
@@ -409,6 +424,7 @@ func (g *gate) manage(w http.ResponseWriter, r *http.Request) {
 	case "/auth/manage/remove":
 		if err = g.st.remove(body.ID); err == nil {
 			log.Printf("gate: removed passkey %s", body.ID)
+			g.revokeSessions()
 			// Its sessions end with it, this browser's included if it signed in with it.
 			if body.ID == current {
 				next = "/auth/login"
@@ -417,6 +433,7 @@ func (g *gate) manage(w http.ResponseWriter, r *http.Request) {
 	case "/auth/manage/signout-others":
 		if err = g.st.rotateKey(); err == nil {
 			log.Printf("gate: signed out all other browsers")
+			g.revokeSessions()
 			g.startSession(w, current)
 		}
 	case "/auth/manage/token-create":
@@ -539,6 +556,45 @@ func (g *gate) sessionUntil(r *http.Request) (string, time.Time, bool) {
 	return cred, until, true
 }
 
+// revokedSignal returns a channel that is closed the next time sessions may have ended
+// before their expiry (see revokeSessions).
+func (g *gate) revokedSignal() <-chan struct{} {
+	g.revokedMu.Lock()
+	defer g.revokedMu.Unlock()
+	if g.revoked == nil {
+		g.revoked = make(chan struct{})
+	}
+	return g.revoked
+}
+
+// revokeSessions wakes everything that holds a session open (terminal websockets, the ask
+// event stream) to check it again, after a passkey is removed or the session key replaced.
+func (g *gate) revokeSessions() {
+	g.revokedMu.Lock()
+	defer g.revokedMu.Unlock()
+	if g.revoked != nil {
+		close(g.revoked)
+		g.revoked = nil
+	}
+}
+
+// cancelWhenRevoked calls cancel once r's session is no longer valid, checking each time
+// sessions are revoked, until ctx ends.
+func (g *gate) cancelWhenRevoked(ctx context.Context, cancel context.CancelFunc, r *http.Request) {
+	for {
+		revoked := g.revokedSignal() // before checking, so a revocation in between isn't missed
+		if !g.loggedIn(r) {
+			cancel()
+			return
+		}
+		select {
+		case <-revoked:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
 func (g *gate) loggedIn(r *http.Request) bool {
 	_, ok := g.session(r)
 	return ok
@@ -583,12 +639,13 @@ func jsonError(w http.ResponseWriter, status int, err error) {
 	json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 }
 
-// watchScript goes first in ttyd's page; see pages/watch.js.
-var watchScript = []byte(`<script src="/auth/watch.js"></script>`)
+// watchScript goes first in ttyd's page (see pages/watch.js), with the ask-mode popup
+// (pages/ask.js).
+var watchScript = []byte(`<script src="/auth/watch.js"></script><script src="/auth/ask.js" defer></script>`)
 
 // modifyTTYDResponse keeps ttyd's responses out of the browser's cache, so a reload
 // always asks the gate (and lands on the sign-in page once the session is over), and
-// adds watch.js to ttyd's page.
+// adds watch.js and ask.js to ttyd's page.
 func modifyTTYDResponse(res *http.Response) error {
 	if res.StatusCode == http.StatusSwitchingProtocols {
 		return nil

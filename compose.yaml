@@ -12,7 +12,8 @@
 #   proxy   mitmproxy forward proxy for all of claude's outbound HTTP(S), built from
 #           proxy/Dockerfile. By default it passes traffic through without decrypting it. egress/egress.toml (from
 #           egress/egress.example.toml) allows, blocks or injects headers per host, and
-#           is reloaded when it changes.
+#           is reloaded when it changes. In ask mode ([ask] there), requests to other
+#           hosts wait while the gate asks in the browser.
 #
 # Egress is enforced: the "claude" network is internal, so the claude container's
 # only way out is the proxy (programs that ignore HTTPS_PROXY can't connect).
@@ -150,6 +151,9 @@ services:
     volumes:
       - tty-sock:/tty
       - gate-data:/data
+      # The proxy's ask-mode socket: the gate shows its questions in the terminal page and
+      # passes back the answers. Not mounted in claude, so Claude can't answer for itself.
+      - ask-sock:/run/egress-ask
       # The claude user's home, writable for /dav/; the gate serves only its work/
       # (GATE_FILES), at /files/ after a passkey login and at /dav/ with a token. A volume
       # subpath would keep the rest of the home (Claude's login in .claude) out of this
@@ -206,6 +210,8 @@ services:
     # The only service with a route out: "claude" is internal, so this proxy is the
     # claude container's sole path to the internet.
     networks: [claude, egress]
+    # The gate's SELinux category, so the gate can connect to the ask-mode socket.
+    security_opt: ["label=level:s0:c742,c743"]
     # The egress policy (allow, block, inject) is data in egress/egress.toml, mounted
     # read-only; the proxy reloads it within seconds of a change, no redeploy needed. The
     # code that enforces it is proxy/egress.py, in the image.
@@ -220,6 +226,9 @@ services:
       - mitmproxy-ca:/home/mitmproxy/.mitmproxy
       # Just the CA certificate, for the claude container to trust.
       - mitmproxy-ca-cert:/ca-cert
+      # Ask mode: the socket the gate asks through, and the answers saved for "1h"/"always".
+      - ask-sock:/run/egress-ask
+      - egress-state:/var/lib/egress
 
 networks:
   claude:
@@ -247,9 +256,17 @@ volumes:
       type: tmpfs
       device: tmpfs
       o: 'uid=1000,gid=1000,mode=0700,context="system_u:object_r:container_file_t:s0:c742,c743"'
+  # In-memory, like tty-sock; holds only the proxy's ask-mode socket, shared by proxy and gate.
+  ask-sock:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: 'uid=1000,gid=1000,mode=0770,context="system_u:object_r:container_file_t:s0:c742,c743"'
   gate-data:
   mitmproxy-ca:
   mitmproxy-ca-cert:
+  # Ask-mode answers saved for a while or always (decisions.json); delete it to forget them all.
+  egress-state:
 
 configs:
   tmux_conf:
