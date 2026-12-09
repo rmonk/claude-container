@@ -3,14 +3,14 @@
 #
 #   podman build --pull -t ghcr.io/rmonk/claude-gate:latest gate/
 #
-FROM docker.io/library/golang:1.26 AS build
+FROM docker.io/library/golang:1.27 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 RUN go test ./... && CGO_ENABLED=0 go build -trimpath -ldflags=-s -o /gate . && mkdir /data
 
-FROM gcr.io/distroless/static-debian12
+FROM gcr.io/distroless/static-debian13
 COPY --from=build /gate /gate
 # Passkeys and the session key; a new volume takes this owner from the image.
 COPY --from=build --chown=1000:1000 /data /data
