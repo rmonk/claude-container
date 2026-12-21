@@ -97,16 +97,25 @@ podman build --pull -t ghcr.io/rmonk/claude-proxy:latest proxy/
   so to scroll back use `Ctrl-b [`, then PgUp or the arrows, and `q` to exit. Claude Code's own mouse
   support is off too (`CLAUDE_CODE_DISABLE_MOUSE=1`), since tmux would otherwise pass its mouse
   tracking through and drags would stop selecting. Shift+drag forces a selection in any app that grabs the mouse.
-- **Persistence**: `/home/$CLAUDE_USER` is the `claude-home` volume. It holds Claude Code itself (`~/.local`), its
+- **Persistence**: `/home/$CLAUDE_USER` is the `claude-home` volume. It holds Claude Code itself (`~/.local`), opencode (`~/.opencode`), its
   login and settings, your shell history, and `~/work`. Closing the tab leaves the tmux session running;
   reopening the page reattaches.
-- **Updates**: Claude Code is a native install owned by the user, so it auto-updates (or run `claude update`).
-  Updates live in the volume. Rebuilding the image only refreshes the OS packages, because the home is
+- **Updates**: Claude Code and opencode are native installs owned by the user, so they auto-update (or run
+  `claude update` / `opencode upgrade`). Updates live in the volume. Rebuilding the image only refreshes the OS packages, because the home is
   filled from the image's template only on first use.
 - **Adding tools**: the user has no sudo, and anything outside its home is lost when the container is
   recreated. For system packages, add them to `claude/Dockerfile`, push to `main`, then pull and redeploy. Per-user tools
   persist in the home volume: `pipx`/`uv tool install`, binaries in `~/.local/bin`, and `npm install -g`
   (`NPM_CONFIG_PREFIX` points it at `~/.local`).
+- **opencode**: the [opencode](https://github.com/anomalyco/opencode) agent harness, run as `opencode`. A
+  home volume made before it was added to the image doesn't have it (the template is copied only on first
+  use); install it there once with `curl -fsSL https://opencode.ai/install | bash -s -- --no-modify-path`.
+  It goes out through the proxy like everything else: in ask mode, expect prompts for `opencode.ai`
+  (update check), `models.opencode.ai` (model list), `registry.npmjs.org` (update download) and your
+  model provider's API host. Give it its API key the
+  way `gh` gets `GITHUB_TOKEN`: a placeholder key in opencode's config and an `[inject."<api host>"]`
+  entry in `egress/egress.toml`, so the real key stays in `.env`. A Claude subscription (`/login`) works
+  only in `claude`, not in opencode. Its TUI takes the mouse, so Shift+drag to select text while it's open.
 - **Tooling**: git, Node.js 24 LTS (from nodejs.org, with `NODE_USE_ENV_PROXY=1` so `fetch`/`https` in Node
   scripts use the proxy), Python/pip/venv/pipx, ripgrep, jq, vim, plus:
   - **GitHub CLI** (`gh`): its `GH_TOKEN` is a placeholder that the proxy swaps for the real

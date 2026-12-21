@@ -55,7 +55,7 @@ export HOME="$home" USER="$user" LOGNAME="$user" SHELL=/bin/bash
 # safe-chain's shims first, so npm/pip/uv/... are checked in every shell, including the
 # non-interactive ones Claude Code runs commands in. `npm install -g` goes to ~/.local
 # (whose bin/ is on PATH), so it lives in the home volume instead of root-owned /usr/local.
-export PATH="$home/.safe-chain/shims:$home/.safe-chain/bin:$home/.local/bin:$PATH"
+export PATH="$home/.safe-chain/shims:$home/.safe-chain/bin:$home/.local/bin:$home/.opencode/bin:$PATH"
 export NPM_CONFIG_PREFIX="$home/.local"
 exec setpriv --reuid="$uid" --regid="$uid" --init-groups --no-new-privs \
   --inh-caps=-all --bounding-set=-all -- sh -c 'cd "$HOME" && exec "$@"' init-user "$@"
