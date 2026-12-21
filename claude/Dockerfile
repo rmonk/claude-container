@@ -157,12 +157,12 @@ COPY --from=gotools /out/leaktk.bash-completion /usr/share/bash-completion/compl
 RUN printf '%s\n' '#!/bin/sh' 'cd "$HOME/work" && exec tmux new-session -A -s main bash -l' \
       > /usr/local/bin/session \
  && chmod 755 /usr/local/bin/session
-# The home template: Claude Code and safe-chain are installed into /opt/home-skel as
+# The home template: Claude Code, opencode and safe-chain are installed into /opt/home-skel as
 # uid 1000. The user itself is created when the container starts (init-user, named by
 # CLAUDE_USER), which copies this template into its home volume on first use.
 RUN groupadd --gid 1000 skel && useradd --uid 1000 --gid 1000 --create-home --home-dir /opt/home-skel skel
 # Debian's /etc/profile resets PATH in login shells; put ours back.
-RUN echo 'PATH="$HOME/.safe-chain/shims:$HOME/.safe-chain/bin:$HOME/.local/bin:$HOME/go/bin:/usr/local/go/bin:$PATH"' \
+RUN echo 'PATH="$HOME/.safe-chain/shims:$HOME/.safe-chain/bin:$HOME/.local/bin:$HOME/.opencode/bin:$HOME/go/bin:/usr/local/go/bin:$PATH"' \
       > /etc/profile.d/10-user-path.sh
 USER skel
 ENV SHELL=/bin/bash \
@@ -174,6 +174,11 @@ RUN curl -fsSL --retry 3 https://claude.ai/install.sh | bash \
  && ln -sfn "$(readlink ~/.local/bin/claude | sed "s|^$HOME/.local/|../|")" ~/.local/bin/claude \
  && ~/.local/bin/claude --version \
  && mkdir -p ~/work
+# opencode, the same way: its installer puts a plain binary in ~/.opencode/bin, and
+# `opencode upgrade` (or its auto-update) re-runs it there, in the home volume. PATH is set
+# in the profile.d line above and in init-user, so its rc-file edits are skipped.
+RUN curl -fsSL --retry 3 https://opencode.ai/install | bash -s -- --no-modify-path \
+ && ~/.opencode/bin/opencode --version
 # Aikido safe-chain: malware/age checks for npm, pip, uv, etc. Installer pinned by checksum
 # (no checksum file is published; claude/versions takes it from the GitHub release asset digest).
 ARG SAFE_CHAIN_VERSION=1.5.29
