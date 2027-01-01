@@ -21,10 +21,10 @@
 # go.sum and the Go checksum database.
 ARG GO_VERSION=1.27.5
 ARG LEAKTK_VERSION=0.3.13
-ARG TRZSZ_VERSION=1.2.1
-ARG GH_VERSION=2.106.1
+ARG TRZSZ_VERSION=1.2.2
+ARG GH_VERSION=2.108.0
 ARG ACTIONLINT_VERSION=1.7.12
-ARG YQ_VERSION=4.54.3
+ARG YQ_VERSION=4.55.1
 FROM docker.io/library/golang:${GO_VERSION}-trixie AS gotools
 ARG LEAKTK_VERSION
 ARG TRZSZ_VERSION
@@ -46,7 +46,7 @@ RUN set -e; git clone -q --depth 1 --branch "v$LEAKTK_VERSION" https://github.co
     cd /src/leaktk; commit=$(git rev-parse HEAD); \
     go get golang.org/x/crypto@latest golang.org/x/text@latest golang.org/x/net@latest golang.org/x/sys@latest \
       github.com/klauspost/compress@latest github.com/google/cel-go@v0.31.0 github.com/moby/sys/user@latest \
-      go.opentelemetry.io/otel/trace@latest github.com/docker/docker@latest; \
+      go.opentelemetry.io/otel/trace@latest github.com/docker/docker@latest github.com/andybalholm/brotli@latest; \
     go mod tidy; \
     go build -ldflags "-s -w -X=github.com/leaktk/leaktk/pkg/version.Version=$LEAKTK_VERSION -X=github.com/leaktk/leaktk/pkg/version.Commit=$commit" \
       -o /out/leaktk .; \
@@ -115,7 +115,7 @@ RUN set -e; arch=$(dpkg --print-architecture); case $arch in amd64) a=x86_64;; a
     install -m 755 ttyd.$a /usr/local/bin/ttyd; rm ttyd.$a
 # Node.js LTS from nodejs.org (Debian's is 20, which ignores HTTP(S)_PROXY). With
 # NODE_USE_ENV_PROXY=1 (24+), fetch and http(s) in node/npm/npx go through the proxy.
-ARG NODE_VERSION=26.15.0
+ARG NODE_VERSION=26.15.1
 RUN set -e; arch=$(dpkg --print-architecture); case $arch in amd64) a=x64;; arm64) a=arm64;; *) echo "unsupported arch: $arch" >&2; exit 1;; esac; \
     v=$NODE_VERSION; tar=node-v$v-linux-$a.tar.xz; base=https://nodejs.org/dist/v$v; cd /tmp; \
     curl -fsSLO --retry 3 $base/$tar; curl -fsSL --retry 3 $base/SHASUMS256.txt | grep " $tar\$" | sha256sum -c -; \
@@ -136,15 +136,15 @@ ENV PATH=/usr/local/go/bin:$PATH
 # Workflow and Dockerfile linters (actionlint is built in the gotools stage above). zizmor
 # audits workflows for security problems; it publishes no checksum file; the sha256 per arch is pinned from the GitHub release asset
 # digests (claude/versions updates them with the version).
-ARG ZIZMOR_VERSION=1.33.1
-ARG ZIZMOR_SHA256_AMD64=3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43
-ARG ZIZMOR_SHA256_ARM64=aa487c792a7cbbe86e4f8dccd3b66de33b3b51813c090aaa0842d7ea08a3fc35
+ARG ZIZMOR_VERSION=1.34.0
+ARG ZIZMOR_SHA256_AMD64=00033f081cb32597a3b65c1eb127d463fa2ea3a568ff3f0c0a0b7eeb4c0fed50
+ARG ZIZMOR_SHA256_ARM64=c150b694fae62a0e7f543dfac0ddb3d2662a2016d3948e5fb7c15ac28212f75f
 RUN set -e; arch=$(dpkg --print-architecture); case $arch in amd64) a=x86_64; sum=$ZIZMOR_SHA256_AMD64;; arm64) a=aarch64; sum=$ZIZMOR_SHA256_ARM64;; *) echo "unsupported arch: $arch" >&2; exit 1;; esac; \
     v=$ZIZMOR_VERSION; tar=zizmor-$a-unknown-linux-gnu.tar.gz; cd /tmp; \
     curl -fsSLO --retry 3 https://github.com/zizmorcore/zizmor/releases/download/v$v/$tar; echo "$sum  $tar" | sha256sum -c -; \
     mkdir zizmor; tar xzf $tar -C zizmor; install -m 755 "$(find zizmor -type f -name zizmor)" /usr/local/bin/zizmor; rm -rf zizmor $tar; \
     zizmor --version
-ARG HADOLINT_VERSION=2.15.1
+ARG HADOLINT_VERSION=2.20.0
 RUN set -e; arch=$(dpkg --print-architecture); case $arch in amd64) a=x86_64;; arm64) a=arm64;; *) echo "unsupported arch: $arch" >&2; exit 1;; esac; \
     v=$HADOLINT_VERSION; f=hadolint-linux-$a; base=https://github.com/hadolint/hadolint/releases/download/v$v; cd /tmp; \
     curl -fsSLO --retry 3 $base/$f; curl -fsSL --retry 3 $base/checksums.sha256 | grep " \*\?$f\$" | sed 's/ \*/  /' | sha256sum -c -; \
@@ -181,8 +181,8 @@ RUN curl -fsSL --retry 3 https://opencode.ai/install | bash -s -- --no-modify-pa
  && ~/.opencode/bin/opencode --version
 # Aikido safe-chain: malware/age checks for npm, pip, uv, etc. Installer pinned by checksum
 # (no checksum file is published; claude/versions takes it from the GitHub release asset digest).
-ARG SAFE_CHAIN_VERSION=1.5.29
-ARG SAFE_CHAIN_SHA256=e9bfa05430bca0efcf26e5a0f06d09b9da8cc21de2e0ffab03f512dde649ebbe
+ARG SAFE_CHAIN_VERSION=1.5.32
+ARG SAFE_CHAIN_SHA256=9da16bee83aa9210d96f6dd3f85e7580ff1315ac2445c74a0839b2b8fe56ba29
 RUN set -e; v=$SAFE_CHAIN_VERSION; cd /tmp; \
     curl -fsSL --retry 3 https://github.com/AikidoSec/safe-chain/releases/download/$v/install-safe-chain.sh -o isc.sh; \
     echo "$SAFE_CHAIN_SHA256  isc.sh" | sha256sum -c -; \
